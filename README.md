@@ -152,7 +152,10 @@ opaque: do not read it as a float (it is not NaN-boxed any more).
   Chunks are capped at 1 MB (`IP_CHUNK_MAX`) because the handle's offset is
   20 bits and is relative to the chunk, so the usable maximum is
   **1 MB - 8** (the 8-byte arena prefix). Longer strings, and null pointers
-  with a non-zero length, are rejected with `SF_NULL`.
+  with a non-zero length, are rejected with `SF_NULL`. The cap applies to the
+  FIRST chunk too: it used to be sized from the pool's entry-count hint
+  (3.2 MB for a 100k-entry pool), which overflowed the 20-bit offset and made
+  every handle past the 1 MB mark resolve to the WRONG string.
 - The size hints passed to `hybrid_create()` are bounded by
   `HYBRID_INTERN_MAX_ENTRIES` (1M entries per pool). A larger hint returns
   `NULL` instead of sizing a table from an overflowed product.
@@ -207,10 +210,12 @@ hybrid_destroy(hp);
 ```
 
 Compile: `-O3 -std=c11 -march=native` (no pthread needed — the pool's lock is
-a spinlock). Tuning knobs are `#ifndef`-
+a spinlock). On AArch64, add `-mno-outline-atomics`: the compiler otherwise
+outlines every atomic read-modify-write into a helper call, and the insert
+path does three of them. Tuning knobs are `#ifndef`-
 guarded at the top of the header: `SHORT_MAX_LEN` (48), `LONG_LOAD_NUM` /
 `LONG_LOAD_DEN` (3/4), `IP_AVG_STRLEN` (32), `IP_CHUNK_MIN` (256 KB),
-`LONG_MAX_CHUNKS` (256), `IP_ARENA_ALIGN` (16).
+`LONG_MAX_CHUNKS` (256), `IP_ARENA_ALIGN` (8).
 
 Gate: `test_hybrid` — single-thread roundtrip/dedup/boundary sizes, 8 threads
 interning the same set concurrently (one handle per string, no duplicate
@@ -221,6 +226,46 @@ under ASan/UBSan. `test_hybrid_lifecycle` covers the delete semantics:
 tombstoned slots keep the probe chain intact (dedup survives an eviction),
 the next insert reuses the deleted slot, evict/intern churn never exhausts
 the table, and stale handles resolve `NULL`. See [Testing](#testing).
+
+### Intern pool vs a Swiss table
+
+`bench_swiss` runs the pool and a hashbrown-style Swiss table in the same
+process, on the same strings, with the same hash — so the comparison isolates
+the *table*, not the hash function. The Swiss table is single-threaded and
+unsafe: it has no lock, no atomics, and no handle. The pool has all three.
+
+100k interned strings, 31 bytes each, AArch64 phone, `make bench_swiss`
+(clang -O3 `-march=native -mno-outline-atomics` — see the Makefile note on why
+the atomics are inlined), 14 interleaved runs; the ratio is measured *inside*
+one process, so the phone's clock drift hits both halves equally (the ratio
+still moves by about +/-0.03 between runs):
+
+| path | pool | Swiss table | ratio (pool / swiss) |
+|------|------|-------------|----------------------|
+| intern (insert) | **25.5 ns** | 27.2 ns | **0.93** — the pool is faster |
+| intern (lookup, by name) | 13.5 ns | 12.5 ns | 1.05 — the Swiss table is ahead |
+| resolve a handle to its bytes | **1.6 ns** | 12.5 ns | 0.13 — the pool is 8x faster |
+
+Before this work the same three rows measured 30.6 ns (1.08x), 14.6 ns (1.16x)
+and 1.6 ns: the insert went from slower than the Swiss table to faster than
+it, and the by-name lookup closed about half of its gap.
+
+At 200k entries — past the cache cliff, where the pool's 3x smaller slot array
+(8 B/slot against the Swiss table's 24) starts to pay — the by-name lookup is
+**22% faster** than the Swiss table (15.2 ns against 20.7 ns, ratio 0.78),
+while the insert is 6% slower (36.5 ns against 33.7 ns): at that size the
+insert is dominated by the arena writes, and the pool writes a prefix and
+pads to the alignment where the Swiss table writes a key pointer.
+
+The by-name lookup at 100k is the one path where the Swiss table is still
+ahead, and the reason is structural: the Swiss table keeps the key pointer *in
+the slot*, so its chain is ctrl -> slot -> bytes, while the pool's slot is 8
+bytes and carries the arena *coordinates* (offset, chunk, tier, fingerprint),
+so it needs one more dependent load — ctrl -> slot -> chunk data -> bytes.
+Storing the pointer in the slot instead would need a 16-byte slot (two stores
+per insert, and a table twice the size), which measures faster on the lookup
+and slower on the insert; the 8-byte slot is the better balance, and it is
+also the only one that can be published with a single atomic store.
 
 Bench: `bench_hybrid` (`make bench`) measures the pool itself, not the hash.
 The single-threaded and the multi-threaded sections are kept apart on purpose —

@@ -10,6 +10,22 @@ endif
 CFLAGS   ?= -O3 -march=native -Wall -Wextra
 REF      := -Irefs -Irefs/t1ha -I.
 
+# On AArch64 the compiler outlines every atomic read-modify-write into a
+# helper call (`__aarch64_ldadd4_relax` and friends). The call and the
+# return cost more than the atomic itself, and the intern pool does three
+# of them per insert. `-mno-outline-atomics` puts the load/store-exclusive
+# sequence inline, where the call was.
+ARCH     := $(shell uname -m)
+ifneq ($(filter aarch64 arm64,$(ARCH)),)
+CFLAGS   += -mno-outline-atomics
+endif
+
+# The benchmarks align their hot loops: the pool's code size moves the
+# code around, and an unaligned loop moved the swiss baseline by up to 15%
+# between two builds of the SAME source — which is noise in any A/B
+# comparison of two implementations.
+BENCHFLAGS := -falign-functions=64 -falign-loops=32
+
 TESTS    := test_sanitize test_quality test_comb16 test_security test_headers \
             smhasher_plums test_edge test_extensive test_hybrid test_hybrid_security \
             test_hybrid_lifecycle
@@ -61,20 +77,20 @@ test_hybrid_lifecycle: test_hybrid_lifecycle.c plumshash.h hybrid_intern.h
 
 # ── benchmarks ───────────────────────────────────────────────────────────
 bench_compete: bench_compete.c plumshash.h refs/rapidhash.h refs/wyhash.h refs/xxhash.h refs/t1ha/t1ha2.c
-	$(CC) $(CFLAGS) $(REF) -o $@ bench_compete.c refs/t1ha/t1ha2.c
+	$(CC) $(CFLAGS) $(BENCHFLAGS) $(REF) -o $@ bench_compete.c refs/t1ha/t1ha2.c
 
 test_speed: test_speed.c plumshash.h
-	$(CC) $(CFLAGS) $(REF) -o $@ test_speed.c
+	$(CC) $(CFLAGS) $(BENCHFLAGS) $(REF) -o $@ test_speed.c
 
 # Intern-pool bench. The single-threaded (latency) and multi-threaded
 # (throughput) sections are kept apart on purpose; `./bench_hybrid st` and
 # `./bench_hybrid mt` run them one at a time.
 bench_hybrid: bench_hybrid.c plumshash.h hybrid_intern.h
-	$(CC) $(CFLAGS) -pthread -o $@ bench_hybrid.c
+	$(CC) $(CFLAGS) $(BENCHFLAGS) -pthread -o $@ bench_hybrid.c
 
 # The intern pool against a Swiss table (hashbrown-style), same process.
 bench_swiss: bench_swiss.c plumshash.h hybrid_intern.h
-	$(CC) $(CFLAGS) -pthread -o $@ bench_swiss.c
+	$(CC) $(CFLAGS) $(BENCHFLAGS) -pthread -o $@ bench_swiss.c
 
 # ── gates ────────────────────────────────────────────────────────────────
 # Quality gate: ASan/UBSan edge checks + quality suite + combination

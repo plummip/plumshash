@@ -89,11 +89,12 @@
 #endif
 /* Arena allocation granularity. Every interned string carries an 8-byte
  * prefix (length + reserved), so the granularity is the floor on the
- * per-string overhead: 16 bytes keeps it at ~8-24 B/string instead of the
- * 32 B/string a 32-byte granularity would cost. The AVX2 compare never
- * reads past the string, so the stored side needs no 32-byte slack. */
+ * per-string overhead: 8 bytes keeps it at ~8 B/string. The stored side
+ * needs no slack either — the byte compare never reads past the string
+ * (the overlapping tail stays inside [0, len)), so the arena holds the
+ * prefix and the bytes and nothing else. */
 #ifndef IP_ARENA_ALIGN
-# define IP_ARENA_ALIGN 16
+# define IP_ARENA_ALIGN 8
 #endif
 #ifndef HYBRID_INTERN_MAX_LEN
 /* Leave headroom for 32-byte arena rounding without uint32 overflow. */
@@ -228,8 +229,16 @@ typedef struct DataChunk {
 } DataChunk;
 _Static_assert(sizeof(DataChunk) == 64, "DataChunk must be 64 bytes");
 
+/* The arena is a list of chunks. The DATA pointer of every chunk is kept
+ * beside the chunk list, because the hot paths must not chase pointers:
+ * `_slot_base` is one load (`chunk_data[chunk]`) instead of two (the chunk
+ * header, then its data field).
+ *
+ * The bump allocator itself stays atomic: the lock-free insert path
+ * allocates without the pool lock. */
 typedef struct {
     DataChunk *chunks[LONG_MAX_CHUNKS];
+    uint8_t   *chunk_data[LONG_MAX_CHUNKS];
     uint16_t   n_chunks;
     uint8_t    cur_chunk;
 } Arena;
@@ -247,13 +256,25 @@ static DataChunk *_arena_chunk_new(uint32_t cap) {
 }
 
 static void _arena_init(Arena *a, uint32_t first_cap) {
+    /* A chunk must fit the 20-bit offset in the handle: the handle names
+     * (chunk, offset within the chunk), so a chunk larger than 1 MB would
+     * truncate the offset and the handle would resolve to the WRONG
+     * string. The pool sizes the first chunk from the expected entry
+     * count, which for a large pool is far past 1 MB — so the cap is not
+     * optional. */
+    if (first_cap > IP_CHUNK_MAX) first_cap = IP_CHUNK_MAX;
     a->chunks[0] = _arena_chunk_new(first_cap);
     a->n_chunks = 1;
     a->cur_chunk = 0;
+    if (a->chunks[0]) {
+        a->chunk_data[0] = a->chunks[0]->data;
+    }
 }
 
 static void _arena_free(Arena *a) {
     for (uint16_t i = 0; i < a->n_chunks; i++) free(a->chunks[i]);
+    a->n_chunks = 0;
+    a->cur_chunk = 0;
 }
 
 static bool _arena_alloc(Arena *a, uint32_t len, uint8_t *cid_out, uint32_t *off_out) {
@@ -279,6 +300,7 @@ static bool _arena_alloc(Arena *a, uint32_t len, uint8_t *cid_out, uint32_t *off
         if (!new_chunk) return false;
         uint16_t new_id = a->n_chunks++;
         a->chunks[new_id] = new_chunk;
+        a->chunk_data[new_id] = new_chunk->data;
         a->cur_chunk = (uint8_t)new_id;
         cid = (uint8_t)new_id;
         off = atomic_fetch_add_explicit(&new_chunk->bump, need,
@@ -322,25 +344,30 @@ static bool _arena_alloc(Arena *a, uint32_t len, uint8_t *cid_out, uint32_t *off
 enum { TIER_T0 = 0, TIER_T1 = 1 };
 
 /* Slot layout (64 bits):
- *   bits  0..31  arena offset
- *   bits 32..39  arena chunk id
- *   bit  40      tier (T0 scratch / T1 stable)
- *   bits 41..55  fingerprint (15 bits)
- *   bits 56..63  spare
+ *   bits  0..19  arena offset within the chunk (a chunk is <= 1 MB)
+ *   bits 20..39  string length
+ *   bits 40..47  arena chunk id
+ *   bit  48      tier (T0 scratch / T1 stable)
+ *   bits 49..63  fingerprint (15 bits)
  *
- * The length is not in the slot: it lives in the arena prefix, in the same
- * cache line as the first bytes of the string. The generation lives there
- * too — it belongs to the LOCATION, not to the slot, because the handle
- * names the location. */
+ * The length is in the slot AND in the arena prefix. The slot copy is what
+ * the probe compares against, so a candidate of a different length is
+ * rejected without touching the arena at all — the prefix copy is still
+ * needed, because `pool_str` hands the length back to the caller.
+ *
+ * The generation lives in the arena prefix: it belongs to the LOCATION,
+ * not to the slot, because the handle names the location. */
 typedef uint64_t IpSlot;
 
-#define IP_SLOT_OFFSET(u) ((uint32_t)((u) & 0xFFFFFFFFu))
-#define IP_SLOT_CHUNK(u)  ((uint8_t)(((u) >> 32) & 0xFFu))
-#define IP_SLOT_TIER(u)   ((uint8_t)(((u) >> 40) & 0x1u))
-#define IP_SLOT_FP(u)     ((uint16_t)(((u) >> 41) & 0x7FFFu))
-#define IP_SLOT_MAKE(off, chunk, tier, fp)                \
-    ((uint64_t)(off) | ((uint64_t)(chunk) << 32) |         \
-     ((uint64_t)(tier) << 40) | ((uint64_t)(fp) << 41))
+#define IP_SLOT_OFFSET(u) ((uint32_t)((u) & 0xFFFFFu))
+#define IP_SLOT_LEN(u)    ((uint32_t)(((u) >> 20) & 0xFFFFFu))
+#define IP_SLOT_CHUNK(u)  ((uint8_t)(((u) >> 40) & 0xFFu))
+#define IP_SLOT_TIER(u)   ((uint8_t)(((u) >> 48) & 0x1u))
+#define IP_SLOT_FP(u)     ((uint16_t)(((u) >> 49) & 0x7FFFu))
+#define IP_SLOT_MAKE(off, len, chunk, tier, fp)          \
+    ((uint64_t)(off) | ((uint64_t)(len) << 20) |         \
+     ((uint64_t)(chunk) << 40) | ((uint64_t)(tier) << 48) | \
+     ((uint64_t)(fp) << 49))
 
 /* Tag and fingerprint come from disjoint parts of the hash, and both are
  * disjoint from the index bits. The old header took its fingerprint from
@@ -388,64 +415,123 @@ typedef struct { uint32_t lo; uint32_t hi; } IpPrefix;
                         (((uint32_t)(gen) & 0xFFu) << 20),               \
                   .hi = (uint32_t)(slot) })
 
+/* The table is IMMUTABLE once it is published: the ctrl array, the slot
+ * array and the slot count travel together, so a reader can never pair a
+ * new ctrl array with an old slot array. The table is swapped as a whole
+ * (a grow, a compaction) and the old one is retired, not freed — a
+ * lock-free probe may still be reading it.
+ *
+ * The payoff is the probe: one atomic load hands the reader a consistent
+ * (ctrl, slots, M) triple, so the lookup path needs NO version check and
+ * NO retry — a stale table is a complete table (a rebuild never removes an
+ * entry) and the answer, an arena LOCATION, does not depend on the slot
+ * index. */
 typedef struct {
-    uint8_t           *ctrl;     /* 1 byte per slot */
-    IpSlot           *slots;    /* 8 bytes per slot */
-    Arena             t0;       /* scratch — bulk-freed at epoch_end */
-    Arena             t1;       /* stable — freed at destroy */
-    uint32_t          M;
-    uint16_t          pool_id;
+    uint8_t  *ctrl;          /* 1 byte per slot */
+    IpSlot   *slots;         /* 8 bytes per slot */
+    uint32_t  M;             /* slots */
+    uint32_t  max_entries;   /* M * LONG_LOAD_NUM / LONG_LOAD_DEN */
+} IpTable;
+
+typedef struct {
+    /* The hot fields come first, so they share a cache line: the table
+     * pointer, the seed, the counters and the lock are all touched by
+     * every intern. The arenas follow — they are big (a chunk-pointer
+     * array each) and are only touched through their first fields. */
+    _Atomic(IpTable *) table;/* the live table (immutable; swapped as a whole) */
     uint64_t          seed;
-    /* Two counter sets: the locked path updates the plain ones (the lock
-     * serialises them, and a plain increment is far cheaper than an atomic
-     * read-modify-write on AArch64), the lock-free path updates the atomic
-     * ones. The reported figures are the sum. */
-    uint32_t          n_entries;    /* locked path */
-    uint32_t          n_tombs;      /* locked path */
+    uint16_t          pool_id;
+    uint32_t          M;      /* mirror of table->M: diagnostics only. The hot
+                                * paths read the table they probed, so they
+                                * always see a consistent slot count. */
+    /* The counters are atomic, but the LOCKED path updates them with a
+     * plain load + relaxed store: the lock serialises the writers, so a
+     * read-modify-write would buy nothing and cost a lot (on AArch64 an
+     * atomic RMW is a locked instruction, not a plain increment). The
+     * lock-free path has no such serialisation and does use an RMW.
+     *
+     * n_entries doubles as the "did anything change while I was probing"
+     * signal: it moves on every publish and on every eviction, so a
+     * change means the probe has to be redone under the lock. */
+    _Atomic uint32_t  n_entries;
+    _Atomic uint32_t  n_tombs;      /* locked path */
     _Atomic uint32_t  n_entries_cas;/* lock-free path */
     _Atomic uint32_t  n_tombs_cas;  /* lock-free path */
-    _Atomic uint32_t  n_inserts;    /* bumped on every publish */
-    _Atomic uint32_t  n_collisions; /* counted in the LOCK-FREE probe */
+    _Atomic uint32_t  n_collisions; /* near-misses: the tag matched, the
+                                     * fingerprint did not */
     /* Lock-free inserts in flight. The table grow waits for them to drain
      * before it swaps the arrays, so an insert can never publish into a
      * table that has just been retired. */
     _Atomic uint32_t  n_inflight;
     _Atomic uint32_t  seq;
-    uint32_t          max_entries;
     uint32_t          epoch[2];       /* per tier: [0] = T0, [1] = T1 */
     /* The table can grow: no handle points into it (a handle names an
      * arena location), so the entries can be re-placed anywhere. The old
-     * arrays are RETIRED, not freed — a lock-free probe may still be reading
-     * them — and a version counter tells a probe whose table was replaced
-     * under it, so it retries. */
+     * table is RETIRED, not freed — a lock-free probe may still be reading
+     * it — and a version counter tells an INSERT whose table was replaced
+     * under it, so it retries. A LOOKUP does not need it: a retired table
+     * still holds every live entry. */
     _Atomic uint32_t  table_ver;
-    uint8_t          *retired_ctrl[32];
-    IpSlot           *retired_slots[32];
-    uint32_t          n_retired;
     IpLock           lock;
+    Arena             t0;       /* scratch — bulk-freed at epoch_end */
+    Arena             t1;       /* stable — freed at destroy */
+    IpTable          *retired[32];
+    uint32_t          n_retired;
 } Pool;
 
 /* Where a slot's string lives: the arena prefix, then the bytes. */
 static inline const uint8_t *_slot_base(const Pool *p, uint64_t sl) {
     const Arena *a = IP_SLOT_TIER(sl) == TIER_T1 ? &p->t1 : &p->t0;
-    return a->chunks[IP_SLOT_CHUNK(sl)]->data + IP_SLOT_OFFSET(sl);
+    return a->chunk_data[IP_SLOT_CHUNK(sl)] + IP_SLOT_OFFSET(sl);
 }
 
+/* Compare the stored bytes with the caller's bytes.
+ *
+ * The stored side is padded to the arena's granularity, but the INPUT side
+ * is not: a vector load may not read past the caller's buffer. The trick
+ * that makes a wide compare safe on both sides is the OVERLAPPING TAIL:
+ * the last chunk is compared at `len - W`, so it ends exactly at the end
+ * of the string and starts inside it. Nothing outside [0, len) is ever
+ * touched, and the whole comparison stays in registers — no call into
+ * memcmp, which on a 31-byte string costs more in call overhead than the
+ * comparison itself.
+ */
 static inline bool _bytes_equal(const uint8_t *ed, const char *s, uint32_t len) {
 #ifdef __AVX2__
-    uint32_t i = 0;
-    for (; i + 32 <= len; i += 32) {
-        __m256i a = _mm256_loadu_si256((const __m256i *)(ed + i));
-        __m256i b = _mm256_loadu_si256((const __m256i *)(s + i));
-        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) != 0xFFFFFFFF) return false;
+    if (len >= 32) {
+        uint32_t i = 0;
+        for (; i + 32 <= len; i += 32) {
+            __m256i a = _mm256_loadu_si256((const __m256i *)(ed + i));
+            __m256i b = _mm256_loadu_si256((const __m256i *)(s + i));
+            if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) != 0xFFFFFFFF) return false;
+        }
+        if (i < len) {
+            uint32_t j = len - 32;
+            __m256i a = _mm256_loadu_si256((const __m256i *)(ed + j));
+            __m256i b = _mm256_loadu_si256((const __m256i *)(s + j));
+            if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) != 0xFFFFFFFF) return false;
+        }
+        return true;
     }
-    if (i < len) {
-        uint32_t rem = len - i;
-        /* A 32-byte vector load would read past a short caller buffer.
-         * The stored side is padded, but the input side is not. */
-        if (memcmp(ed + i, s + i, rem) != 0) return false;
+    return memcmp(ed, s, len) == 0;
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    if (len >= 16) {
+        uint32_t i = 0;
+        for (; i + 16 <= len; i += 16) {
+            uint8x16_t a = vld1q_u8(ed + i);
+            uint8x16_t b = vld1q_u8((const uint8_t *)s + i);
+            /* every lane equal -> the minimum lane is 0xFF */
+            if (vminvq_u8(vceqq_u8(a, b)) != 0xFF) return false;
+        }
+        if (i < len) {
+            uint32_t j = len - 16;
+            uint8x16_t a = vld1q_u8(ed + j);
+            uint8x16_t b = vld1q_u8((const uint8_t *)s + j);
+            if (vminvq_u8(vceqq_u8(a, b)) != 0xFF) return false;
+        }
+        return true;
     }
-    return true;
+    return memcmp(ed, s, len) == 0;
 #else
     return memcmp(ed, s, len) == 0;
 #endif
@@ -507,6 +593,28 @@ static inline void _ctrl_scan(const uint8_t *c, uint8_t tag,
 #endif
 }
 
+static IpTable *_table_new(uint32_t M) {
+    size_t ctrl_bytes = ((size_t)M + 63u) & ~(size_t)63u;   /* aligned_alloc needs a multiple */
+    size_t slot_bytes = ((size_t)M * sizeof(IpSlot) + 63u) & ~(size_t)63u;
+    IpTable *t = (IpTable *)calloc(1, sizeof(IpTable));
+    if (!t) return NULL;
+    t->ctrl  = (uint8_t *)aligned_alloc(64, ctrl_bytes);
+    t->slots = (IpSlot *)aligned_alloc(64, slot_bytes);
+    if (!t->ctrl || !t->slots) {
+        free(t->ctrl); free(t->slots); free(t);
+        return NULL;
+    }
+    t->M = M;
+    t->max_entries = (uint32_t)((uint64_t)M * LONG_LOAD_NUM / LONG_LOAD_DEN);
+    memset(t->ctrl, 0, ctrl_bytes);
+    return t;
+}
+
+static void _table_free(IpTable *t) {
+    if (!t) return;
+    free(t->ctrl); free(t->slots); free(t);
+}
+
 static Pool *pool_create(uint16_t pool_id, uint32_t expected, uint64_t seed) {
     if (expected > HYBRID_INTERN_MAX_ENTRIES) return NULL;
     if (expected < 64) expected = 64;
@@ -517,17 +625,14 @@ static Pool *pool_create(uint16_t pool_id, uint32_t expected, uint64_t seed) {
 
     Pool *p = (Pool *)calloc(1, sizeof(Pool));
     if (!p) return NULL;
-    size_t ctrl_bytes = ((size_t)M + 63u) & ~(size_t)63u;   /* aligned_alloc needs a multiple */
-    p->ctrl = (uint8_t *)aligned_alloc(64, ctrl_bytes);
-    p->slots = (IpSlot *)aligned_alloc(64, ((size_t)M * sizeof(IpSlot) + 63u) & ~(size_t)63u);
-    if (!p->ctrl || !p->slots) { free(p->ctrl); free(p->slots); free(p); return NULL; }
-    p->M = M;
+    IpTable *t = _table_new(M);
+    if (!t) { free(p); return NULL; }
     p->pool_id = pool_id;
     p->seed = seed;
     p->table_ver = 1;
-    p->max_entries = (uint32_t)(M * LONG_LOAD_NUM / LONG_LOAD_DEN);
     __atomic_store_n(&p->lock.flag, 0, __ATOMIC_RELAXED);
-    memset(p->ctrl, 0, ctrl_bytes);
+    p->M = t->M;
+    atomic_store_explicit(&p->table, t, memory_order_release);
 
     uint64_t cap64 = (uint64_t)expected * IP_AVG_STRLEN;
     uint32_t cap = cap64 > UINT32_MAX ? UINT32_MAX : (uint32_t)cap64;
@@ -541,11 +646,9 @@ static void pool_destroy(Pool *p) {
     if (!p) return;
     _arena_free(&p->t0);
     _arena_free(&p->t1);
-    for (uint32_t i = 0; i < p->n_retired; i++) {
-        free(p->retired_ctrl[i]);
-        free(p->retired_slots[i]);
-    }
-    free(p->ctrl); free(p->slots); free(p);
+    for (uint32_t i = 0; i < p->n_retired; i++) _table_free(p->retired[i]);
+    _table_free(atomic_load_explicit(&p->table, memory_order_relaxed));
+    free(p);
 }
 
 /* The tier a handle carries for a given entry tier. */
@@ -594,26 +697,30 @@ static inline uint32_t _ctrl_deleted_mask(const uint8_t *c) {
 
 /* Walk the probe chain for (h, len, s).
  *
- * Sets match_slot (and match_gen) when an existing entry is found, else
- * insert_slot — the slot where a new entry goes. The chain is scanned a
- * group at a time: one vector load of ctrl bytes per step, and the slot
- * array is touched only for slots whose tag matches. */
-static void _pool_probe(Pool *p, uint64_t h, uint32_t len,
-                        const char *s, uint8_t tier,
-                        uint32_t *match_slot, uint32_t *insert_slot) {
-    /* The table can be replaced under a lock-free probe (a grow). The
-     * version counter tells us, and we simply scan again — the table is
-     * only a lookup accelerator now, so a stale scan is never wrong, just
-     * incomplete. */
-    for (int attempt = 0; attempt < 4; attempt++) {
-        uint32_t v0 = atomic_load_explicit(&p->table_ver, memory_order_acquire);
-        const uint8_t *ctrl = p->ctrl;
-        const IpSlot *slots = p->slots;
-        const uint32_t M = p->M;
+ * Sets match_slot when an existing entry is found, else insert_slot — the
+ * slot where a new entry goes. The chain is scanned a group at a time: one
+ * vector load of ctrl bytes per step, and the slot array is touched only
+ * for slots whose tag matches.
+ *
+ * The table is immutable, so there is no version check and no retry: a
+ * retired table still holds every live entry (a rebuild never removes
+ * one) and the answer is an arena LOCATION, which does not depend on the
+ * slot index. A lookup therefore costs one atomic load and one scan.
+ *
+ * `want_insert` picks the variant: a LOOKUP never looks for a tombstone
+ * (the insert path is the only one that needs one), so the tombstone scan
+ * stays off the lookup path. */
+static inline void _pool_scan(Pool *p, const IpTable *t, uint64_t h,
+                              uint32_t len, const char *s, uint8_t tier,
+                              int want_insert,
+                              uint32_t *match_slot, uint32_t *insert_slot) {
+    {
+        const uint8_t *ctrl = t->ctrl;
+        const IpSlot *slots = t->slots;
+        const uint32_t M = t->M;
 
         const uint32_t home = (uint32_t)h & (M - 1);
-        uint8_t  tag = IP_HASH_TAG(h);
-        if (!tag) tag = 1;                       /* 0 means "never used" */
+        const uint8_t  tag = IP_HASH_TAG(h);
         const uint16_t fp = IP_HASH_FP(h);
 
         const uint32_t gmask = IP_GROUP - 1;
@@ -637,17 +744,26 @@ static void _pool_probe(Pool *p, uint64_t h, uint32_t len,
                 mm &= mm - 1;
                 uint32_t slot = group + i;
                 uint64_t sl = __atomic_load_n(&slots[slot], __ATOMIC_RELAXED);
-                atomic_fetch_add_explicit(&p->n_collisions, 1, memory_order_relaxed);
-                if (IP_SLOT_FP(sl) != fp) continue;
+                if (IP_SLOT_FP(sl) != fp) {
+                    /* A near-miss: the tag matched but the fingerprint did
+                     * not. Counting it HERE keeps the atomic
+                     * read-modify-write off the hot path — the common case
+                     * is a candidate whose fingerprint matches. */
+                    atomic_fetch_add_explicit(&p->n_collisions, 1,
+                                              memory_order_relaxed);
+                    continue;
+                }
                 if (IP_SLOT_TIER(sl) != tier) continue;
+                /* The length is in the SLOT, so a candidate of another
+                 * length is rejected without touching the arena at all. */
+                if (IP_SLOT_LEN(sl) != len) continue;
                 const uint8_t *base = _slot_base(p, sl);
-                uint32_t elen = IP_PREFIX_LEN((const IpPrefix *)base);
-                if (elen != len) continue;
                 if (!_bytes_equal(base + sizeof(IpPrefix), s, len)) continue;
                 *match_slot = slot;
-                goto done;
+                return;
             }
-            if (first_del == UINT32_MAX && _ctrl_any_deleted(ctrl + group)) {
+            if (want_insert && first_del == UINT32_MAX &&
+                _ctrl_any_deleted(ctrl + group)) {
                 uint32_t dm = _ctrl_deleted_mask(ctrl + group);
                 if (g == 0 && (home & gmask))
                     dm &= ~((1u << (home & gmask)) - 1u);
@@ -657,17 +773,15 @@ static void _pool_probe(Pool *p, uint64_t h, uint32_t len,
                 /* The chain ends in this group. Insert at the first tombstone we
                  * passed (a tombstone is a usable slot), else at the first empty
                  * slot. */
+                if (!want_insert) return;
                 uint32_t i = _ctz32(em);
                 *insert_slot = (first_del != UINT32_MAX) ? first_del : (group + i);
-                goto done;
+                return;
             }
             group = (group + IP_GROUP) & (M - 1);
         }
         /* The whole table was walked: no empty slot, but maybe a tombstone. */
-        *insert_slot = first_del;
-    done:
-        if (v0 == atomic_load_explicit(&p->table_ver, memory_order_acquire)) return;
-        /* the table was replaced under us — scan again */
+        if (want_insert) *insert_slot = first_del;
     }
 }
 
@@ -683,16 +797,14 @@ static void _pool_probe(Pool *p, uint64_t h, uint32_t len,
  * The old arrays are retired rather than freed: a lock-free probe may still
  * be reading them. They are released when the pool is destroyed. */
 static bool _pool_rebuild(Pool *p, uint32_t M2) {
-    if (p->n_retired >= (uint32_t)(sizeof p->retired_ctrl / sizeof p->retired_ctrl[0]))
+    if (p->n_retired >= (uint32_t)(sizeof p->retired / sizeof p->retired[0]))
         return false;
     if (M2 > (1u << 24)) return false;
 
-    size_t ctrl_bytes = ((size_t)M2 + 63u) & ~(size_t)63u;
-    size_t slot_bytes = ((size_t)M2 * sizeof(IpSlot) + 63u) & ~(size_t)63u;
-    uint8_t *nc = (uint8_t *)aligned_alloc(64, ctrl_bytes);
-    IpSlot *ns = (IpSlot *)aligned_alloc(64, slot_bytes);
-    if (!nc || !ns) { free(nc); free(ns); return false; }
-    memset(nc, 0, ctrl_bytes);
+    IpTable *nt = _table_new(M2);
+    if (!nt) return false;
+    uint8_t *nc = nt->ctrl;
+    IpSlot  *ns = nt->slots;
 
     /* Bump the version FIRST: an insert that starts now sees the new one
      * and retries. Then wait for the in-flight inserts to drain — an insert
@@ -706,9 +818,10 @@ static bool _pool_rebuild(Pool *p, uint32_t M2) {
 #endif
     }
 
-    const uint32_t oldM = p->M;
-    uint8_t *old_ctrl = p->ctrl;
-    IpSlot *old_slots = p->slots;
+    const IpTable *old = atomic_load_explicit(&p->table, memory_order_acquire);
+    const uint32_t oldM = old->M;
+    const uint8_t *old_ctrl = old->ctrl;
+    const IpSlot *old_slots = old->slots;
 
     for (uint32_t i = 0; i < oldM; i++) {
         uint8_t ctrl = old_ctrl[i];
@@ -720,7 +833,6 @@ static bool _pool_rebuild(Pool *p, uint32_t M2) {
         uint64_t h = plumshash((const char *)(base + sizeof(IpPrefix)), elen, p->seed);
         uint32_t home = (uint32_t)h & (M2 - 1);
         uint8_t  tag = IP_HASH_TAG(h);
-        if (!tag) tag = 1;
         uint16_t fp = IP_HASH_FP(h);
         /* linear insertion into the empty table */
         uint32_t slot = home;
@@ -728,8 +840,8 @@ static bool _pool_rebuild(Pool *p, uint32_t M2) {
             uint32_t s2 = (home + k) & (M2 - 1);
             if (nc[s2] == IP_CTRL_EMPTY) { slot = s2; break; }
         }
-        ns[slot] = IP_SLOT_MAKE(IP_SLOT_OFFSET(sl), IP_SLOT_CHUNK(sl),
-                                 IP_SLOT_TIER(sl), fp);
+        ns[slot] = IP_SLOT_MAKE(IP_SLOT_OFFSET(sl), IP_SLOT_LEN(sl),
+                                 IP_SLOT_CHUNK(sl), IP_SLOT_TIER(sl), fp);
         nc[slot] = tag;
         /* The prefix holds the slot back-pointer, and the entry just moved:
          * update it, or an eviction would tombstone the wrong slot. */
@@ -737,17 +849,17 @@ static bool _pool_rebuild(Pool *p, uint32_t M2) {
         pfx->hi = slot;
     }
 
-    p->ctrl = nc;
-    p->slots = ns;
-    p->M = M2;
-    p->max_entries = (uint32_t)(M2 * LONG_LOAD_NUM / LONG_LOAD_DEN);
+    /* Publish the new table as a whole: a reader that loads it gets a
+     * consistent (ctrl, slots, M) triple, and the old table is retired
+     * rather than freed (a lock-free probe may still be reading it). */
+    p->M = nt->M;
+    atomic_store_explicit(&p->table, nt, memory_order_release);
     /* the rebuilt table holds only live entries: no tombstones */
-    p->n_tombs = 0;
+    atomic_store_explicit(&p->n_tombs, 0, memory_order_relaxed);
     atomic_store_explicit(&p->n_tombs_cas, 0, memory_order_relaxed);
 
-    /* retire the old arrays (a lock-free probe may still be reading them) */
-    p->retired_ctrl[p->n_retired] = old_ctrl;
-    p->retired_slots[p->n_retired] = old_slots;
+    /* retire the old table (a lock-free probe may still be reading it) */
+    p->retired[p->n_retired] = (IpTable *)old;
     p->n_retired++;
     return true;
 }
@@ -765,19 +877,21 @@ static bool _pool_rebuild(Pool *p, uint32_t M2) {
  * Both are one pass over the table plus one hash per live entry, so both
  * are amortised O(1) per insert. */
 static void _pool_maybe_resize(Pool *p) {
-    uint32_t entries = p->n_entries +
+    uint32_t entries = atomic_load_explicit(&p->n_entries, memory_order_relaxed) +
         atomic_load_explicit(&p->n_entries_cas, memory_order_relaxed);
-    uint32_t tombs = p->n_tombs +
+    uint32_t tombs = atomic_load_explicit(&p->n_tombs, memory_order_relaxed) +
         atomic_load_explicit(&p->n_tombs_cas, memory_order_relaxed);
-    if (entries + (p->M / 4) >= p->M) {
+    const IpTable *t = atomic_load_explicit(&p->table, memory_order_relaxed);
+    const uint32_t M = t->M;
+    if (entries + (M / 4) >= M) {
         /* 75% of the LIVE entries -> grow. Tombstones do not count: a
          * deleted slot is a reusable slot, not a full one. */
-        if (_pool_rebuild(p, p->M * 2)) return;
+        if (_pool_rebuild(p, M * 2)) return;
     }
-    if (tombs > p->M / 4 && tombs > entries) {
+    if (tombs > M / 4 && tombs > entries) {
         /* a quarter of the table is tombstones and they outnumber the live
          * entries -> compact at the same size */
-        _pool_rebuild(p, p->M);
+        _pool_rebuild(p, M);
     }
 }
 
@@ -785,11 +899,11 @@ static void _pool_maybe_resize(Pool *p) {
 /* Claim a slot: EMPTY or DELETED -> RESERVED. Returns 1 if we own it.
  * `was_deleted` reports whether we took over a tombstone (the caller
  * accounts for it). */
-static inline int _pool_claim(Pool *p, uint32_t slot, int *was_deleted) {
-    uint8_t expect = __atomic_load_n(&p->ctrl[slot], __ATOMIC_RELAXED);
+static inline int _pool_claim(const IpTable *t, uint32_t slot, int *was_deleted) {
+    uint8_t expect = __atomic_load_n(&t->ctrl[slot], __ATOMIC_RELAXED);
     if (expect != IP_CTRL_EMPTY && expect != IP_CTRL_DELETED) return 0;
     uint8_t want = IP_CTRL_RESERVED;
-    if (!__atomic_compare_exchange_n(&p->ctrl[slot], &expect, want,
+    if (!__atomic_compare_exchange_n(&t->ctrl[slot], &expect, want,
                                      0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         return 0;
     if (was_deleted) *was_deleted = (expect == IP_CTRL_DELETED);
@@ -800,11 +914,11 @@ static inline int _pool_claim(Pool *p, uint32_t slot, int *was_deleted) {
  * holds OUR string: if it does, that thread won the race for this string
  * and its handle is the answer — no duplicate entry is created. Returns 1
  * if the slot resolved to our string. */
-static int _pool_await_reserved(Pool *p, uint32_t slot, uint64_t h,
-                                uint32_t len, const char *s, uint8_t tier,
-                                SF_Handle *out) {
+static int _pool_await_reserved(Pool *p, const IpTable *t, uint32_t slot,
+                                uint64_t h, uint32_t len, const char *s,
+                                uint8_t tier, SF_Handle *out) {
     for (int spin = 0; spin < 8192; spin++) {
-        uint8_t c = __atomic_load_n(&p->ctrl[slot], __ATOMIC_ACQUIRE);
+        uint8_t c = __atomic_load_n(&t->ctrl[slot], __ATOMIC_ACQUIRE);
         if (c == IP_CTRL_RESERVED) {
 #if defined(__aarch64__) || defined(__arm__)
             __asm__ __volatile__("yield");
@@ -812,12 +926,12 @@ static int _pool_await_reserved(Pool *p, uint32_t slot, uint64_t h,
             continue;
         }
         /* the slot resolved */
-        uint64_t sl = __atomic_load_n(&p->slots[slot], __ATOMIC_RELAXED);
+        uint64_t sl = __atomic_load_n(&t->slots[slot], __ATOMIC_RELAXED);
         if (IP_SLOT_FP(sl) != IP_HASH_FP(h)) return 0;
         if (IP_SLOT_TIER(sl) != tier) return 0;
+        if (IP_SLOT_LEN(sl) != len) return 0;
         const uint8_t *base = _slot_base(p, sl);
         const IpPrefix *pfx = (const IpPrefix *)base;
-        if (IP_PREFIX_LEN(pfx) != len) return 0;
         if (!_bytes_equal(base + sizeof(IpPrefix), s, len)) return 0;
         uint16_t chunk = (uint16_t)((tier == TIER_T1 ? IR_CHUNK_TIER : 0u) |
                                     (IP_SLOT_CHUNK(sl) & IR_CHUNK_INDEX));
@@ -831,24 +945,30 @@ static int _pool_await_reserved(Pool *p, uint32_t slot, uint64_t h,
 /* Write the entry into a slot we own and publish it: the ctrl byte goes
  * from RESERVED to OCCUPIED, and it is written LAST so a reader that sees
  * OCCUPIED also sees the slot and the string bytes. */
-static SF_Handle _pool_publish_claimed(Pool *p, uint32_t slot, uint64_t h,
-                                        uint32_t off, uint8_t cid, uint8_t tier,
+static SF_Handle _pool_publish_claimed(Pool *p, const IpTable *t, uint32_t slot,
+                                        uint64_t h, uint32_t off, uint32_t len,
+                                        uint8_t cid, uint8_t tier,
                                         int was_deleted, int lock_free) {
-    uint64_t sl = IP_SLOT_MAKE(off, cid, tier, IP_HASH_FP(h));
-    __atomic_store_n(&p->slots[slot], sl, __ATOMIC_RELAXED);
+    uint64_t sl = IP_SLOT_MAKE(off, len, cid, tier, IP_HASH_FP(h));
+    __atomic_store_n(&t->slots[slot], sl, __ATOMIC_RELAXED);
     Arena *ar = tier == TIER_T1 ? &p->t1 : &p->t0;
-    IpPrefix *pfx = (IpPrefix *)(ar->chunks[cid & IR_CHUNK_INDEX]->data + off);
+    IpPrefix *pfx = (IpPrefix *)(ar->chunk_data[cid & IR_CHUNK_INDEX] + off);
     pfx->hi = slot;
-    __atomic_store_n(&p->ctrl[slot], IP_HASH_TAG(h), __ATOMIC_RELEASE);
+    __atomic_store_n(&t->ctrl[slot], IP_HASH_TAG(h), __ATOMIC_RELEASE);
     if (lock_free) {
         atomic_fetch_add_explicit(&p->n_entries_cas, 1, memory_order_relaxed);
         if (was_deleted)
             atomic_fetch_sub_explicit(&p->n_tombs_cas, 1, memory_order_relaxed);
     } else {
-        p->n_entries++;
-        if (was_deleted) p->n_tombs--;
+        /* Under the lock the writers are serialised: a load + a relaxed
+         * store is enough, and it is not an atomic read-modify-write. */
+        uint32_t e = atomic_load_explicit(&p->n_entries, memory_order_relaxed);
+        atomic_store_explicit(&p->n_entries, e + 1u, memory_order_relaxed);
+        if (was_deleted) {
+            uint32_t tb = atomic_load_explicit(&p->n_tombs, memory_order_relaxed);
+            atomic_store_explicit(&p->n_tombs, tb - 1u, memory_order_relaxed);
+        }
     }
-    atomic_fetch_add_explicit(&p->n_inserts, 1, memory_order_relaxed);
     uint16_t chunk = (uint16_t)((tier == TIER_T1 ? IR_CHUNK_TIER : 0u) |
                                 (cid & IR_CHUNK_INDEX));
     return _encode_handle(p->pool_id, p->epoch[tier == TIER_T1 ? 1 : 0],
@@ -865,11 +985,12 @@ static SF_Handle pool_intern_locked_held(Pool *p, const char *s, uint32_t len,
     Arena *a = tier == TIER_T1 ? &p->t1 : &p->t0;
 
     uint32_t match_slot = UINT32_MAX, insert_slot = UINT32_MAX;
+    const IpTable *t = atomic_load_explicit(&p->table, memory_order_relaxed);
     _seq_begin(&p->seq);
     SF_Handle out = SF_NULL;
-    _pool_probe(p, h, len, s, tier, &match_slot, &insert_slot);
+    _pool_scan(p, t, h, len, s, tier, 1, &match_slot, &insert_slot);
     if (match_slot != UINT32_MAX) {
-        uint64_t sl = __atomic_load_n(&p->slots[match_slot], __ATOMIC_RELAXED);
+        uint64_t sl = __atomic_load_n(&t->slots[match_slot], __ATOMIC_RELAXED);
         const IpPrefix *pfx = (const IpPrefix *)_slot_base(p, sl);
         uint16_t chunk = (uint16_t)((tier == TIER_T1 ? IR_CHUNK_TIER : 0u) |
                                     (IP_SLOT_CHUNK(sl) & IR_CHUNK_INDEX));
@@ -879,7 +1000,7 @@ static SF_Handle pool_intern_locked_held(Pool *p, const char *s, uint32_t len,
         uint32_t total = (len + 8u + (IP_ARENA_ALIGN - 1u)) & ~(uint32_t)(IP_ARENA_ALIGN - 1u);
         uint8_t cid; uint32_t off;
         if (_arena_alloc(a, len + 8u, &cid, &off)) {
-            uint8_t *base = a->chunks[cid]->data + off;
+            uint8_t *base = a->chunk_data[cid] + off;
             IpPrefix *pfx = (IpPrefix *)base;
             uint8_t *dst = base + sizeof(IpPrefix);
             uint32_t padded = total - (uint32_t)sizeof(IpPrefix);
@@ -888,9 +1009,9 @@ static SF_Handle pool_intern_locked_held(Pool *p, const char *s, uint32_t len,
             if (len) memcpy(dst, s, len);
             if (padded > len) memset(dst + len, 0, padded - len);
             int was_deleted = 0;
-            if (_pool_claim(p, insert_slot, &was_deleted)) {
-                out = _pool_publish_claimed(p, insert_slot, h, off, cid, tier,
-                                            was_deleted, 0);
+            if (_pool_claim(t, insert_slot, &was_deleted)) {
+                out = _pool_publish_claimed(p, t, insert_slot, h, off, len, cid,
+                                            tier, was_deleted, 0);
                 _pool_maybe_resize(p);
             }
         }
@@ -917,27 +1038,31 @@ static SF_Handle pool_intern_locked(Pool *p, const char *s, uint32_t len,
  *
  * The in-flight counter plus the table version keep a grow from retiring a
  * table while an insert is publishing into it. */
-static SF_Handle pool_intern_lf(Pool *p, const char *s, uint32_t len,
-                                uint8_t tier) {
+__attribute__((noinline)) static SF_Handle pool_intern_lf(Pool *p, const char *s,
+                                uint32_t len, uint8_t tier) {
     uint64_t h = plumshash(s, len, p->seed);
     Arena *a = &p->t1;
 
     for (int attempt = 0; attempt < 32; attempt++) {
-        /* Register as in flight, then check the table version: if the table
-         * was replaced while we registered, retry on the new one. */
+        /* Register as in flight, then check the table version AND the table
+         * pointer: if the table was replaced while we registered, retry on
+         * the new one. Publishing into the table we probed (and only into
+         * that one) is what keeps an insert from writing into a table that
+         * has already been retired. */
         uint32_t v0 = atomic_load_explicit(&p->table_ver, memory_order_acquire);
         atomic_fetch_add_explicit(&p->n_inflight, 1, memory_order_acq_rel);
         uint32_t v1 = atomic_load_explicit(&p->table_ver, memory_order_acquire);
+        const IpTable *t = atomic_load_explicit(&p->table, memory_order_relaxed);
         if (v1 != v0) {
             atomic_fetch_sub_explicit(&p->n_inflight, 1, memory_order_release);
             continue;
         }
 
         uint32_t match_slot = UINT32_MAX, insert_slot = UINT32_MAX;
-        _pool_probe(p, h, len, s, tier, &match_slot, &insert_slot);
+        _pool_scan(p, t, h, len, s, tier, 1, &match_slot, &insert_slot);
 
         if (match_slot != UINT32_MAX) {
-            uint64_t sl = __atomic_load_n(&p->slots[match_slot], __ATOMIC_RELAXED);
+            uint64_t sl = __atomic_load_n(&t->slots[match_slot], __ATOMIC_RELAXED);
             const IpPrefix *pfx = (const IpPrefix *)_slot_base(p, sl);
             uint16_t chunk = (uint16_t)(IR_CHUNK_TIER | (IP_SLOT_CHUNK(sl) & IR_CHUNK_INDEX));
             SF_Handle hit = _encode_handle(p->pool_id, p->epoch[1],
@@ -957,7 +1082,7 @@ static SF_Handle pool_intern_lf(Pool *p, const char *s, uint32_t len,
             atomic_fetch_sub_explicit(&p->n_inflight, 1, memory_order_release);
             return SF_NULL;
         }
-        uint8_t *base = a->chunks[cid]->data + off;
+        uint8_t *base = a->chunk_data[cid] + off;
         IpPrefix *pfx = (IpPrefix *)base;
         uint8_t *dst = base + sizeof(IpPrefix);
         uint32_t padded = ((len + (uint32_t)sizeof(IpPrefix) + (IP_ARENA_ALIGN - 1u))
@@ -969,16 +1094,17 @@ static SF_Handle pool_intern_lf(Pool *p, const char *s, uint32_t len,
         if (padded > len) memset(dst + len, 0, padded - len);
 
         int was_deleted = 0;
-        if (_pool_claim(p, insert_slot, &was_deleted)) {
-            SF_Handle out = _pool_publish_claimed(p, insert_slot, h, off, cid,
-                                                  tier, was_deleted, 1);
+        if (_pool_claim(t, insert_slot, &was_deleted)) {
+            SF_Handle out = _pool_publish_claimed(p, t, insert_slot, h, off, len,
+                                                  cid, tier, was_deleted, 1);
             atomic_fetch_sub_explicit(&p->n_inflight, 1, memory_order_release);
-            /* The table grows under the lock (the rebuild swaps the arrays,
+            /* The table grows under the lock (the rebuild swaps the table,
              * so it must not race with a lock-free insert) — but only when
              * it is actually time, which is once per doubling. */
-            if (p->n_entries +
+            const IpTable *cur = atomic_load_explicit(&p->table, memory_order_relaxed);
+            if (atomic_load_explicit(&p->n_entries, memory_order_relaxed) +
                 atomic_load_explicit(&p->n_entries_cas, memory_order_relaxed)
-                + (p->M / 4) >= p->M) {
+                + (cur->M / 4) >= cur->M) {
                 _lock(&p->lock);
                 _pool_maybe_resize(p);
                 _unlock(&p->lock);
@@ -989,7 +1115,7 @@ static SF_Handle pool_intern_lf(Pool *p, const char *s, uint32_t len,
         /* Someone else took the slot. If they are publishing OUR string,
          * their entry is the answer. */
         SF_Handle won;
-        if (_pool_await_reserved(p, insert_slot, h, len, s, tier, &won)) {
+        if (_pool_await_reserved(p, t, insert_slot, h, len, s, tier, &won)) {
             atomic_fetch_sub_explicit(&p->n_inflight, 1, memory_order_release);
             return won;
         }
@@ -1001,6 +1127,10 @@ static SF_Handle pool_intern_lf(Pool *p, const char *s, uint32_t len,
     return pool_intern_locked(p, s, len, tier);
 }
 
+static SF_Handle pool_intern_insert(Pool *p, const char *s, uint32_t len,
+                                    uint8_t tier, uint64_t h,
+                                    const IpTable *t, uint32_t insert_slot);
+
 static SF_Handle pool_intern(Pool *p, const char *s, uint32_t len, uint8_t tier) {
     /* The arena prefix (8 bytes) rides along with every string, so the
      * usable length is 8 less than the arena limit. */
@@ -1011,20 +1141,43 @@ static SF_Handle pool_intern(Pool *p, const char *s, uint32_t len, uint8_t tier)
          * interned never touches the lock at all. That is the hot path for
          * a shared pool. */
         uint64_t h = plumshash(s, len, p->seed);
+        /* One atomic load hands us a consistent table: the ctrl array, the
+         * slot array and the slot count travel together. */
+        const IpTable *t = atomic_load_explicit(&p->table, memory_order_relaxed);
         uint32_t match_slot = UINT32_MAX, insert_slot = UINT32_MAX;
-        /* Remember the insert counter: if it has not moved by the time we
-         * hold the lock, nobody inserted anything meanwhile and the slot
-         * we found is still ours — so the re-probe can be skipped. */
-        uint32_t ins0 = atomic_load_explicit(&p->n_inserts, memory_order_relaxed);
-        _pool_probe(p, h, len, s, tier, &match_slot, &insert_slot);
+        _pool_scan(p, t, h, len, s, tier, 1, &match_slot, &insert_slot);
         if (match_slot != UINT32_MAX) {
-            uint64_t sl = __atomic_load_n(&p->slots[match_slot], __ATOMIC_RELAXED);
+            uint64_t sl = __atomic_load_n(&t->slots[match_slot], __ATOMIC_RELAXED);
             const IpPrefix *pfx = (const IpPrefix *)_slot_base(p, sl);
             uint16_t chunk = (uint16_t)(IR_CHUNK_TIER | (IP_SLOT_CHUNK(sl) & IR_CHUNK_INDEX));
             return _encode_handle(p->pool_id, p->epoch[1], IP_PREFIX_GEN(pfx),
                                   chunk, IP_SLOT_OFFSET(sl));
         }
         if (insert_slot == UINT32_MAX) return SF_NULL;
+        /* The insert half lives in its own function: the LOOKUP half above
+         * is the hot path, and it should not share an instruction cache
+         * line with the arena copy, the lock and the compaction check. */
+        return pool_intern_insert(p, s, len, tier, h, t, insert_slot);
+    }
+
+    /* Scratch tier: the epoch boundary releases its arena, so everything
+     * stays under the lock. */
+    return pool_intern_locked(p, s, len, tier);
+}
+
+/* The insert half of the stable tier: the string is NOT in the table.
+ * Kept out of line so the lookup path stays small. */
+__attribute__((noinline)) static SF_Handle pool_intern_insert(
+        Pool *p, const char *s, uint32_t len, uint8_t tier,
+        uint64_t h, const IpTable *t, uint32_t insert_slot) {
+    {
+        /* Remember the entry counter: if it has not moved by the time we
+         * hold the lock, nobody published anything meanwhile and the slot
+         * we found is still ours — so the re-probe can be skipped. These
+         * two loads sit on the INSERT path only: a lookup that hits never
+         * reaches them. */
+        uint32_t ins0 = atomic_load_explicit(&p->n_entries, memory_order_relaxed);
+        uint32_t ins0c = atomic_load_explicit(&p->n_entries_cas, memory_order_relaxed);
 
         /* Prepare the arena data outside the lock: the bump allocator is
          * atomic and the copy is the expensive part of an insert. */
@@ -1032,7 +1185,7 @@ static SF_Handle pool_intern(Pool *p, const char *s, uint32_t len, uint8_t tier)
         uint8_t cid; uint32_t off;
         if (!_arena_alloc(a, len + (uint32_t)sizeof(IpPrefix), &cid, &off))
             return SF_NULL;
-        uint8_t *base = a->chunks[cid]->data + off;
+        uint8_t *base = a->chunk_data[cid] + off;
         IpPrefix *pfx = (IpPrefix *)base;
         uint8_t *dst = base + sizeof(IpPrefix);
         uint32_t padded = ((len + (uint32_t)sizeof(IpPrefix) + (IP_ARENA_ALIGN - 1u))
@@ -1049,29 +1202,43 @@ static SF_Handle pool_intern(Pool *p, const char *s, uint32_t len, uint8_t tier)
          * the CAS path then wins by a wide margin. */
         if (_trylock(&p->lock)) {
             SF_Handle out = SF_NULL;
-            /* Re-probe under the lock only if another thread inserted
-             * something since our lock-free probe: under the lock no insert
-             * can be in flight, so an unchanged counter means our slot is
-             * still ours and the string was not interned meanwhile. */
-            uint32_t ms = UINT32_MAX, is = insert_slot;
-            uint32_t ins1 = atomic_load_explicit(&p->n_inserts, memory_order_relaxed);
-            if (ins1 != ins0) {
-                _pool_probe(p, h, len, s, tier, &ms, &is);
+            /* The table we probed must still be the live one: our slot
+             * belongs to THAT table, and publishing into a table that has
+             * been retired would lose the entry. A rebuild runs under this
+             * lock, so under the lock the table cannot change again. */
+            const IpTable *t2 = atomic_load_explicit(&p->table, memory_order_relaxed);
+            uint32_t ms = UINT32_MAX, is = UINT32_MAX;
+            if (t2 != t) {
+                /* The table was replaced between our probe and the lock:
+                 * scan the new one. */
+                _pool_scan(p, t2, h, len, s, tier, 1, &ms, &is);
+            } else {
+                is = insert_slot;
+                /* Re-probe under the lock only if another thread inserted
+                 * something since our lock-free probe: under the lock no
+                 * insert can be in flight, so an unchanged counter means our
+                 * slot is still ours and the string was not interned
+                 * meanwhile. */
+                uint32_t ins1 = atomic_load_explicit(&p->n_entries, memory_order_relaxed);
+                uint32_t ins1c = atomic_load_explicit(&p->n_entries_cas, memory_order_relaxed);
+                if (ins1 != ins0 || ins1c != ins0c) {
+                    _pool_scan(p, t, h, len, s, tier, 1, &ms, &is);
+                }
             }
             if (ms != UINT32_MAX) {
-                uint64_t sl = __atomic_load_n(&p->slots[ms], __ATOMIC_RELAXED);
+                uint64_t sl = __atomic_load_n(&t2->slots[ms], __ATOMIC_RELAXED);
                 const IpPrefix *pfx2 = (const IpPrefix *)_slot_base(p, sl);
                 uint16_t chunk2 = (uint16_t)(IR_CHUNK_TIER | (IP_SLOT_CHUNK(sl) & IR_CHUNK_INDEX));
                 out = _encode_handle(p->pool_id, p->epoch[1], IP_PREFIX_GEN(pfx2),
                                      chunk2, IP_SLOT_OFFSET(sl));
             } else if (is != UINT32_MAX) {
                 int was_deleted = 0;
-                if (_pool_claim(p, is, &was_deleted)) {
-                    out = _pool_publish_claimed(p, is, h, off, cid, tier,
-                                                was_deleted, 0);
-                    if (p->n_entries +
+                if (_pool_claim(t2, is, &was_deleted)) {
+                    out = _pool_publish_claimed(p, t2, is, h, off, len, cid,
+                                                tier, was_deleted, 0);
+                    if (atomic_load_explicit(&p->n_entries, memory_order_relaxed) +
                         atomic_load_explicit(&p->n_entries_cas, memory_order_relaxed)
-                        + (p->M / 4) >= p->M) {
+                        + (t2->M / 4) >= t2->M) {
                         _pool_maybe_resize(p);
                     }
                 }
@@ -1083,10 +1250,6 @@ static SF_Handle pool_intern(Pool *p, const char *s, uint32_t len, uint8_t tier)
          * that is the price of not queueing behind the lock. */
         return pool_intern_lf(p, s, len, tier);
     }
-
-    /* Scratch tier: the epoch boundary releases its arena, so everything
-     * stays under the lock. */
-    return pool_intern_locked(p, s, len, tier);
 }
 
 static void pool_evict(Pool *p, SF_Handle h) {
@@ -1099,7 +1262,7 @@ static void pool_evict(Pool *p, SF_Handle h) {
     _lock(&p->lock);
     _seq_begin(&p->seq);
     uint32_t off = _handle_offset(h);
-    IpPrefix *pfx = (IpPrefix *)(a->chunks[index]->data + off);
+    IpPrefix *pfx = (IpPrefix *)(a->chunk_data[index] + off);
     uint32_t gen = IP_PREFIX_GEN(pfx);
     if (gen == (uint32_t)_handle_gen(h)) {
         /* Invalidate the LOCATION: bump its generation, so every handle
@@ -1108,12 +1271,17 @@ static void pool_evict(Pool *p, SF_Handle h) {
         /* And drop the entry from the table. The slot index comes from the
          * prefix — the handle names the location, not the slot. */
         uint32_t slot = IP_PREFIX_SLOT(pfx);
-        if (slot < p->M) {
-            uint8_t ctrl = __atomic_load_n(&p->ctrl[slot], __ATOMIC_ACQUIRE);
+        const IpTable *t = atomic_load_explicit(&p->table, memory_order_relaxed);
+        if (slot < t->M) {
+            uint8_t ctrl = __atomic_load_n(&t->ctrl[slot], __ATOMIC_ACQUIRE);
             if (ctrl != IP_CTRL_EMPTY && ctrl != IP_CTRL_DELETED) {
-                __atomic_store_n(&p->ctrl[slot], IP_CTRL_DELETED, __ATOMIC_RELEASE);
-                p->n_entries--;
-                p->n_tombs++;
+                __atomic_store_n(&t->ctrl[slot], IP_CTRL_DELETED, __ATOMIC_RELEASE);
+                atomic_store_explicit(&p->n_entries,
+                    atomic_load_explicit(&p->n_entries, memory_order_relaxed) - 1u,
+                    memory_order_relaxed);
+                atomic_store_explicit(&p->n_tombs,
+                    atomic_load_explicit(&p->n_tombs, memory_order_relaxed) + 1u,
+                    memory_order_relaxed);
             }
         }
     }
@@ -1131,7 +1299,7 @@ static const char *pool_str(Pool *p, SF_Handle h, uint32_t *len_out) {
     if (_handle_epoch(h) != p->epoch[tier == TIER_T1 ? 1 : 0]) return NULL;
     const Arena *a = tier == TIER_T1 ? &p->t1 : &p->t0;
     if (index >= a->n_chunks) return NULL;
-    const uint8_t *base = a->chunks[index]->data + _handle_offset(h);
+    const uint8_t *base = a->chunk_data[index] + _handle_offset(h);
     const IpPrefix *pfx = (const IpPrefix *)base;
     if (IP_PREFIX_GEN(pfx) != (uint32_t)_handle_gen(h)) return NULL;
     uint32_t len = IP_PREFIX_LEN(pfx);
@@ -1151,18 +1319,23 @@ static uint32_t pool_epoch_end(Pool *p) {
     /* Bump the scratch epoch FIRST: every live scratch handle becomes
      * stale in one step, before the arena it points into is released. */
     p->epoch[0] = (p->epoch[0] + 1u) & 0xFFFu;
-    for (uint32_t i = 0; i < p->M; i++) {
-        uint8_t ctrl = __atomic_load_n(&p->ctrl[i], __ATOMIC_ACQUIRE);
+    const IpTable *t = atomic_load_explicit(&p->table, memory_order_relaxed);
+    for (uint32_t i = 0; i < t->M; i++) {
+        uint8_t ctrl = __atomic_load_n(&t->ctrl[i], __ATOMIC_ACQUIRE);
         if (ctrl == IP_CTRL_EMPTY || ctrl == IP_CTRL_DELETED) continue;
-        uint64_t sl = __atomic_load_n(&p->slots[i], __ATOMIC_RELAXED);
+        uint64_t sl = __atomic_load_n(&t->slots[i], __ATOMIC_RELAXED);
         if (IP_SLOT_TIER(sl) != TIER_T0) continue;
-        __atomic_store_n(&p->ctrl[i], IP_CTRL_DELETED, __ATOMIC_RELEASE);
-        p->n_entries--;
-        p->n_tombs++;
+        __atomic_store_n(&t->ctrl[i], IP_CTRL_DELETED, __ATOMIC_RELEASE);
+        atomic_store_explicit(&p->n_entries,
+            atomic_load_explicit(&p->n_entries, memory_order_relaxed) - 1u,
+            memory_order_relaxed);
+        atomic_store_explicit(&p->n_tombs,
+            atomic_load_explicit(&p->n_tombs, memory_order_relaxed) + 1u,
+            memory_order_relaxed);
         cleared++;
     }
     _arena_free(&p->t0);
-    uint32_t cap = p->max_entries * IP_AVG_STRLEN;
+    uint32_t cap = t->max_entries * IP_AVG_STRLEN;
     if (cap < IP_CHUNK_MIN) cap = IP_CHUNK_MIN;
     _arena_init(&p->t0, cap);
     _seq_end(&p->seq);
@@ -1246,16 +1419,18 @@ typedef struct {
 
 static HybridStats hybrid_stats(HybridPool *hp) {
     HybridStats s = {0};
-    s.short_entries = hp->short_pool->n_entries +
+    const IpTable *st = atomic_load_explicit(&hp->short_pool->table, memory_order_relaxed);
+    const IpTable *lt = atomic_load_explicit(&hp->long_pool->table, memory_order_relaxed);
+    s.short_entries = atomic_load_explicit(&hp->short_pool->n_entries, memory_order_relaxed) +
         atomic_load_explicit(&hp->short_pool->n_entries_cas, memory_order_relaxed);
-    s.short_max = hp->short_pool->M;
+    s.short_max = st->M;
     s.short_collisions = atomic_load_explicit(&hp->short_pool->n_collisions, memory_order_relaxed);
-    s.short_tombs = hp->short_pool->n_tombs +
+    s.short_tombs = atomic_load_explicit(&hp->short_pool->n_tombs, memory_order_relaxed) +
         atomic_load_explicit(&hp->short_pool->n_tombs_cas, memory_order_relaxed);
-    s.long_entries = hp->long_pool->n_entries +
+    s.long_entries = atomic_load_explicit(&hp->long_pool->n_entries, memory_order_relaxed) +
         atomic_load_explicit(&hp->long_pool->n_entries_cas, memory_order_relaxed);
-    s.long_max = hp->long_pool->M;
-    s.long_tombs = hp->long_pool->n_tombs +
+    s.long_max = lt->M;
+    s.long_tombs = atomic_load_explicit(&hp->long_pool->n_tombs, memory_order_relaxed) +
         atomic_load_explicit(&hp->long_pool->n_tombs_cas, memory_order_relaxed);
     s.long_collisions = atomic_load_explicit(&hp->long_pool->n_collisions, memory_order_relaxed);
     s.short_load = (double)s.short_entries / s.short_max;

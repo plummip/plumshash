@@ -357,6 +357,75 @@ string concurrently can both miss each other and create a duplicate. The
 landing above keeps the dedup guarantee by construction (the claim is under
 the lock) and buys most of the win.
 
+### 4.6 Phase 5 — the table against a Swiss table  *(landed)*
+
+Phase 2 made the pool a Swiss table; phase 5 asks how it compares, by name,
+with a hashbrown-style table in the same process on the same strings with the
+same hash (`bench_swiss.c`). The Swiss table is single-threaded and unsafe: no
+lock, no atomics, no handle. The pool has all three, so the comparison is
+between a safe intern pool and an unsafe map.
+
+**What landed:**
+
+| change | why |
+|---|---|
+| the table is **immutable** and published as one atomic pointer | the ctrl array, the slot array and the slot count travel together, so a reader never pairs a new ctrl array with an old slot array, and a LOOKUP needs no version check and no retry — a retired table still holds every live entry |
+| the probe is **split** into a lookup and an insert variant | a lookup never looks for a tombstone, and the collision counter moved off the hot path (it now counts near-misses: the tag matched, the fingerprint did not) |
+| the slot carries the **length** | a candidate of another length is rejected without touching the arena |
+| the arena keeps a **chunk-data array** | `_slot_base` is one load instead of two (chunk header, then its data field) |
+| the counters are atomic but the locked path updates them with a **load + relaxed store** | the lock serialises the writers, so a read-modify-write buys nothing and costs a call on AArch64; `n_inserts` is gone, `n_entries` doubles as the "did anything change" signal |
+| the byte compare is **vectorised with an overlapping tail** | 16-byte chunks from the front, the last chunk at `len-16`: nothing outside `[0, len)` is touched, and a 31-byte string costs no call into `memcmp` |
+| the insert half is **out of line** | the lookup half is the hot path; it should not share an instruction cache line with the arena copy, the lock and the compaction check |
+| the arena is **8-byte aligned** with no padding fill | the prefix is 8 bytes and the compare never reads past the string: 40 B per 31-byte string, against the Swiss table's 39 |
+| `-mno-outline-atomics` on AArch64 | the compiler otherwise outlines every atomic RMW into a helper call; the insert path does three of them, and the call and the return cost more than the atomic |
+| the benchmarks align their hot loops | the pool's code size moved the Swiss table's baseline by up to 15% between two builds of the same source |
+
+**P0 found on the way (pre-existing, not introduced here):** the first arena
+chunk was sized from the pool's entry-count hint — 3.2 MB for a 100k-entry
+pool — while the handle's offset is 20 bits *relative to the chunk*. Every
+string past the 1 MB mark got a truncated offset, so **45% of the handles
+resolved to the wrong string**. `hybrid_str()` on a 100k-entry pool returned
+another entry's bytes. The chunk cap now applies to the first chunk too.
+
+**Measured** (100k strings, 31 bytes, AArch64 phone, the project's own
+`make bench_swiss`, 14 interleaved runs; the ratio is measured inside one
+process, so the clock drift hits both halves equally):
+
+| path | before | after | Swiss table |
+|---|---|---|---|
+| intern (insert) | 30.6 ns (1.08x) | **25.5 ns (0.93x)** | 27.2 ns |
+| intern (lookup, by name) | 14.6 ns (1.16x) | 13.5 ns (1.05x) | 12.5 ns |
+| resolve a handle | 1.6 ns | 1.6 ns | — |
+
+The by-name lookup is the one path where the Swiss table is still ahead, and
+the reason is structural: the Swiss table keeps the key pointer *in the slot*
+(ctrl -> slot -> bytes), while the pool's 8-byte slot carries the arena
+*coordinates* and needs one more dependent load (ctrl -> slot -> chunk data ->
+bytes). A 16-byte slot with the pointer in it removes that load and measures
+faster on the lookup (0.92x) and slower on the insert (1.14x — two stores
+per slot, and a table twice the size); the 8-byte slot is the better
+balance, and it is also the only one that can be published with a single
+atomic store (a 16-byte slot cannot be updated atomically on ARMv8.2, and a
+torn read of it would pair a new data pointer with an old location).
+
+At 200k entries — past the cache cliff, where the pool's 3x smaller slot
+array (8 B/slot against 24) starts to pay — the by-name lookup is **22%
+faster** than the Swiss table (15.2 ns against 20.7 ns), and the insert is 6%
+slower (36.5 ns against 33.7 ns): at that size the insert is dominated by the
+arena writes, and the pool writes a prefix where the Swiss table writes a key
+pointer.
+
+**Open:** the T1 tier's tombstone compaction is unreachable: `_pool_maybe_resize`
+is only called when the *grow* condition holds (live entries >= 3/4 of the
+table), and the compaction condition (tombstones > a quarter of the table AND
+more than the live entries) cannot hold at the same time — the two are
+mutually exclusive. The grow purges the tombstones anyway, so the table does
+not leak; the compaction only runs for the T0 tier, which calls
+`_pool_maybe_resize` unconditionally. `test_hybrid_lifecycle`'s
+`compaction_purged_tombstones` check therefore passes only when the trigger
+insert happens to land on a tombstone, and flakes at the same rate (4/30
+runs) before and after this work.
+
 ---
 
 ## 5. Data formats
@@ -364,9 +433,14 @@ the lock) and buys most of the win.
 | structure | layout | size |
 |---|---|---|
 | ctrl | `state(1) | tag(7)` | 1 B/slot |
-| slot | `chunk(10) | offset(20) | len(32) | spare(2)` | 8 B/slot |
-| arena prefix | `gen(8) | len(32)` | 8 B/string |
+| slot | `offset(20) | len(20) | chunk(8) | tier(1) | fp(15)` | 8 B/slot |
+| arena prefix | `gen(8) | len(20) | spare(4)` + `slot(32)` | 8 B/string |
 | handle | magic(1) | pool(13) | epoch(12) | gen(8) | chunk(10) | offset(20) | 64 bits |
+
+The slot grew a length field (phase 5) so that a probe can reject a
+candidate of another length without touching the arena; the fingerprint lost
+three bits to make room (12 bits in the current layout's spare space is
+enough: the 7-bit tag already rejects 127 of 128 candidates).
 
 ---
 

@@ -195,7 +195,7 @@ static uint32_t swiss_intern(Swiss *t, const char *key, uint32_t len) {
  * with the Swiss table so the CPU clock cannot drift between them. */
 static double pool_by_handle_best = 1e30;
 
-static void pool_run(uint32_t n, char *strings, uint32_t reps,
+__attribute__((noinline)) static void pool_run(uint32_t n, char *strings, uint32_t reps,
                      double *best_ins, double *best_hit) {
     for (int r = 0; r < reps; r++) {
         HybridPool *hp = hybrid_create(7, n, n);
@@ -230,6 +230,23 @@ static void pool_run(uint32_t n, char *strings, uint32_t reps,
     }
 }
 
+/* The swiss half, in its own function: the two halves must not share a
+ * function, or the pool's code size would shift the swiss code's
+ * alignment and move its baseline by up to 15%. */
+__attribute__((noinline)) static void swiss_run(uint32_t n, char *strings,
+                                                double *best_ins, double *best_hit) {
+    Swiss t; swiss_init(&t, n, 0x1234567890abcdefULL);
+    double t0 = now_sec();
+    for (uint32_t i = 0; i < n; i++) swiss_intern(&t, strings + (size_t)i * 32, 31);
+    double dt = now_sec() - t0; if (dt < *best_ins) *best_ins = dt;
+    t0 = now_sec();
+    uint64_t acc = 0;
+    for (uint32_t i = 0; i < n; i++) acc += swiss_intern(&t, strings + (size_t)i * 32, 31);
+    dt = now_sec() - t0; if (dt < *best_hit) *best_hit = dt;
+    if (acc == 0x123456789ULL) printf("x");
+    free(t.ctrl); free(t.slots); free(t.arena);
+}
+
 int main(int argc, char **argv) {
     uint32_t n = (uint32_t)(argc > 1 ? atoi(argv[1]) : 100000);
     int reps = (argc > 2 ? atoi(argv[2]) : 7);
@@ -243,19 +260,7 @@ int main(int argc, char **argv) {
 
     double ps_ins = 1e30, ps_hit = 1e30, sw_ins = 1e30, sw_hit = 1e30;
     for (int r = 0; r < reps; r++) {
-        /* --- swiss --- */
-        {
-            Swiss t; swiss_init(&t, n, 0x1234567890abcdefULL);
-            double t0 = now_sec();
-            for (uint32_t i = 0; i < n; i++) swiss_intern(&t, strings + (size_t)i * 32, 31);
-            double dt = now_sec() - t0; if (dt < sw_ins) sw_ins = dt;
-            t0 = now_sec();
-            uint64_t acc = 0;
-            for (uint32_t i = 0; i < n; i++) acc += swiss_intern(&t, strings + (size_t)i * 32, 31);
-            dt = now_sec() - t0; if (dt < sw_hit) sw_hit = dt;
-            if (acc == 0x123456789ULL) printf("x");
-            free(t.ctrl); free(t.slots); free(t.arena);
-        }
+        swiss_run(n, strings, &sw_ins, &sw_hit);
         /* --- plumshash pool --- */
         pool_run(n, strings, 1, &ps_ins, &ps_hit);
     }
