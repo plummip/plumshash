@@ -454,9 +454,12 @@ typedef struct {
      * signal: it moves on every publish and on every eviction, so a
      * change means the probe has to be redone under the lock. */
     _Atomic uint32_t  n_entries;
-    _Atomic uint32_t  n_tombs;      /* locked path */
+    _Atomic uint32_t  n_tombs;      /* one counter: the tombstones are only
+                                     * touched on the rare paths (an evict,
+                                     * an epoch clear, a tombstone reuse),
+                                     * so it can be a plain RMW and still
+                                     * be read cheaply on every insert */
     _Atomic uint32_t  n_entries_cas;/* lock-free path */
-    _Atomic uint32_t  n_tombs_cas;  /* lock-free path */
     _Atomic uint32_t  n_collisions; /* near-misses: the tag matched, the
                                      * fingerprint did not */
     /* Lock-free inserts in flight. The table grow waits for them to drain
@@ -856,12 +859,28 @@ static bool _pool_rebuild(Pool *p, uint32_t M2) {
     atomic_store_explicit(&p->table, nt, memory_order_release);
     /* the rebuilt table holds only live entries: no tombstones */
     atomic_store_explicit(&p->n_tombs, 0, memory_order_relaxed);
-    atomic_store_explicit(&p->n_tombs_cas, 0, memory_order_relaxed);
 
     /* retire the old table (a lock-free probe may still be reading it) */
     p->retired[p->n_retired] = (IpTable *)old;
     p->n_retired++;
     return true;
+}
+
+/* Does the table need a grow or a compaction?
+ *
+ * The two conditions are independent: the grow wants the live entries to
+ * fill the table, the compaction wants the tombstones to. Gating the call
+ * on the grow condition alone made the T1 compaction unreachable (a table
+ * that is 3/4 live cannot also be 1/4 dead), so the tombstones of a
+ * churn-heavy pool were only purged by the next grow — which doubles the
+ * table instead of keeping it. */
+static inline bool _pool_resize_needed(const Pool *p, uint32_t M) {
+    uint32_t entries = atomic_load_explicit(&p->n_entries, memory_order_relaxed) +
+        atomic_load_explicit(&p->n_entries_cas, memory_order_relaxed);
+    uint32_t tombs = atomic_load_explicit(&p->n_tombs, memory_order_relaxed);
+    if (entries + (M / 4) >= M) return true;          /* grow */
+    if (tombs > M / 4 && tombs > entries) return true;  /* compact */
+    return false;
 }
 
 /* Keep the table healthy. Called under the lock.
@@ -879,8 +898,7 @@ static bool _pool_rebuild(Pool *p, uint32_t M2) {
 static void _pool_maybe_resize(Pool *p) {
     uint32_t entries = atomic_load_explicit(&p->n_entries, memory_order_relaxed) +
         atomic_load_explicit(&p->n_entries_cas, memory_order_relaxed);
-    uint32_t tombs = atomic_load_explicit(&p->n_tombs, memory_order_relaxed) +
-        atomic_load_explicit(&p->n_tombs_cas, memory_order_relaxed);
+    uint32_t tombs = atomic_load_explicit(&p->n_tombs, memory_order_relaxed);
     const IpTable *t = atomic_load_explicit(&p->table, memory_order_relaxed);
     const uint32_t M = t->M;
     if (entries + (M / 4) >= M) {
@@ -957,18 +975,14 @@ static SF_Handle _pool_publish_claimed(Pool *p, const IpTable *t, uint32_t slot,
     __atomic_store_n(&t->ctrl[slot], IP_HASH_TAG(h), __ATOMIC_RELEASE);
     if (lock_free) {
         atomic_fetch_add_explicit(&p->n_entries_cas, 1, memory_order_relaxed);
-        if (was_deleted)
-            atomic_fetch_sub_explicit(&p->n_tombs_cas, 1, memory_order_relaxed);
     } else {
         /* Under the lock the writers are serialised: a load + a relaxed
          * store is enough, and it is not an atomic read-modify-write. */
         uint32_t e = atomic_load_explicit(&p->n_entries, memory_order_relaxed);
         atomic_store_explicit(&p->n_entries, e + 1u, memory_order_relaxed);
-        if (was_deleted) {
-            uint32_t tb = atomic_load_explicit(&p->n_tombs, memory_order_relaxed);
-            atomic_store_explicit(&p->n_tombs, tb - 1u, memory_order_relaxed);
-        }
     }
+    if (was_deleted)
+        atomic_fetch_sub_explicit(&p->n_tombs, 1, memory_order_relaxed);
     uint16_t chunk = (uint16_t)((tier == TIER_T1 ? IR_CHUNK_TIER : 0u) |
                                 (cid & IR_CHUNK_INDEX));
     return _encode_handle(p->pool_id, p->epoch[tier == TIER_T1 ? 1 : 0],
@@ -1102,9 +1116,7 @@ __attribute__((noinline)) static SF_Handle pool_intern_lf(Pool *p, const char *s
              * so it must not race with a lock-free insert) — but only when
              * it is actually time, which is once per doubling. */
             const IpTable *cur = atomic_load_explicit(&p->table, memory_order_relaxed);
-            if (atomic_load_explicit(&p->n_entries, memory_order_relaxed) +
-                atomic_load_explicit(&p->n_entries_cas, memory_order_relaxed)
-                + (cur->M / 4) >= cur->M) {
+            if (_pool_resize_needed(p, cur->M)) {
                 _lock(&p->lock);
                 _pool_maybe_resize(p);
                 _unlock(&p->lock);
@@ -1236,9 +1248,7 @@ __attribute__((noinline)) static SF_Handle pool_intern_insert(
                 if (_pool_claim(t2, is, &was_deleted)) {
                     out = _pool_publish_claimed(p, t2, is, h, off, len, cid,
                                                 tier, was_deleted, 0);
-                    if (atomic_load_explicit(&p->n_entries, memory_order_relaxed) +
-                        atomic_load_explicit(&p->n_entries_cas, memory_order_relaxed)
-                        + (t2->M / 4) >= t2->M) {
+                    if (_pool_resize_needed(p, t2->M)) {
                         _pool_maybe_resize(p);
                     }
                 }
@@ -1279,9 +1289,7 @@ static void pool_evict(Pool *p, SF_Handle h) {
                 atomic_store_explicit(&p->n_entries,
                     atomic_load_explicit(&p->n_entries, memory_order_relaxed) - 1u,
                     memory_order_relaxed);
-                atomic_store_explicit(&p->n_tombs,
-                    atomic_load_explicit(&p->n_tombs, memory_order_relaxed) + 1u,
-                    memory_order_relaxed);
+                atomic_fetch_add_explicit(&p->n_tombs, 1, memory_order_relaxed);
             }
         }
     }
@@ -1329,9 +1337,7 @@ static uint32_t pool_epoch_end(Pool *p) {
         atomic_store_explicit(&p->n_entries,
             atomic_load_explicit(&p->n_entries, memory_order_relaxed) - 1u,
             memory_order_relaxed);
-        atomic_store_explicit(&p->n_tombs,
-            atomic_load_explicit(&p->n_tombs, memory_order_relaxed) + 1u,
-            memory_order_relaxed);
+        atomic_fetch_add_explicit(&p->n_tombs, 1, memory_order_relaxed);
         cleared++;
     }
     _arena_free(&p->t0);
@@ -1425,13 +1431,11 @@ static HybridStats hybrid_stats(HybridPool *hp) {
         atomic_load_explicit(&hp->short_pool->n_entries_cas, memory_order_relaxed);
     s.short_max = st->M;
     s.short_collisions = atomic_load_explicit(&hp->short_pool->n_collisions, memory_order_relaxed);
-    s.short_tombs = atomic_load_explicit(&hp->short_pool->n_tombs, memory_order_relaxed) +
-        atomic_load_explicit(&hp->short_pool->n_tombs_cas, memory_order_relaxed);
+    s.short_tombs = atomic_load_explicit(&hp->short_pool->n_tombs, memory_order_relaxed);
     s.long_entries = atomic_load_explicit(&hp->long_pool->n_entries, memory_order_relaxed) +
         atomic_load_explicit(&hp->long_pool->n_entries_cas, memory_order_relaxed);
     s.long_max = lt->M;
-    s.long_tombs = atomic_load_explicit(&hp->long_pool->n_tombs, memory_order_relaxed) +
-        atomic_load_explicit(&hp->long_pool->n_tombs_cas, memory_order_relaxed);
+    s.long_tombs = atomic_load_explicit(&hp->long_pool->n_tombs, memory_order_relaxed);
     s.long_collisions = atomic_load_explicit(&hp->long_pool->n_collisions, memory_order_relaxed);
     s.short_load = (double)s.short_entries / s.short_max;
     s.long_load = (double)s.long_entries / s.long_max;
