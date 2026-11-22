@@ -9,9 +9,11 @@ dependencies, MPL-2.0.
   including 0, no globals, no allocation, no platform-specific code
 - **Verified** — SMHasher full battery (all 15 groups) + standalone quality
   gates (see [Testing](#testing))
-- **Ships with** — `hybrid_intern.h`, a string-intern pool on the same hash:
-  lock-free reads, zero-copy `str()`, stable + epoch-scratch tiers
-  (see [hybrid_intern.h](#hybrid_internh--string-interning-on-plumshash))
+- **Ships with** — two table structures on the same hash: `hybrid_intern.h`,
+  a string-intern pool (lock-free reads, zero-copy `str()`, stable +
+  epoch-scratch tiers), and `plummap.h`, a key → value map
+  (see [hybrid_intern.h](#hybrid_internh--string-interning-on-plumshash) and
+  [plummap.h](#plummaph--the-key--value-table))
 
 ## Quick start
 
@@ -287,6 +289,73 @@ single-threaded run, and cache-locality work is invisible in a contended one.
 `./bench_hybrid st` and `./bench_hybrid mt` run one section at a time; each
 case prints one machine-readable `bench section=… case=… ns=… ops_s=…` line.
 
+## plummap.h — the key → value table
+
+The pool cannot be a map. It answers "these bytes are THIS string" — an
+identity, deduped, resolvable back to the bytes, with epochs and tiers — and
+attaching a value to that identity needs a side table, a lock and a lifetime
+policy that a plain map does not want. `plummap.h` is the second table
+structure: the same probe (one ctrl byte per slot, a vector compare per probe
+group, the tag from the top of the hash, tombstones reused on the insert path
+only), pointed at a different question.
+
+```c
+#define PLUMSHASH_IMPLEMENTATION
+#include "plumshash.h"
+#include "plummap.h"
+
+PlMap *m = pl_map_new(1024);              /* expected size; grows at 3/4 */
+pl_map_put(m, "cid", 3, 42, NULL);        /* keys are bytes, may contain NUL */
+uint64_t v;
+if (pl_map_get(m, "cid", 3, &v)) { /* v == 42 */ }
+pl_map_del(m, "cid", 3, NULL);            /* tombstone, reused by the next put */
+
+PlMapIter it = { m, 0 };
+const char *k; uint32_t klen; uint64_t val;
+while (pl_map_next(&it, &k, &klen, &val)) { /* table order */ }
+pl_map_free(m);
+```
+
+| | intern pool | plummap |
+|---|---|---|
+| question | which string is this? | what value is on this key? |
+| slot | 8 B (arena coordinates) | 16 B (`loc` + `len|fp` + `value`) |
+| keys | deduped, one copy per distinct string | copied once per key, on first insert |
+| read | handle → bytes, zero-copy, lock-free | key → `uint64` |
+| lifetime | T0 scratch / T1 stable, epochs | until `pl_map_free` |
+| threads | lock-free reads, serialized writes | none (caller owns it) |
+
+Keys are copied into a bump arena the map owns; a grow re-places the *slots*
+and never the keys, because a slot names its key by arena coordinate rather
+than by pointer. The arena keeps its chunks until destroy — the pool learned
+that the hard way (see the epoch-boundary commit), and the map has no reason
+to relearn it.
+
+`make bench_map` runs it against a Swiss-style key → value map in the same
+process: same hash, same probe, 32-byte slots against plummap's 16. 100k
+keys of 31 bytes, pinned, median of per-repetition ratios over 5–7 ABBA
+repetitions:
+
+| path | ratio (plummap / Swiss map) |
+|------|------------------------------|
+| get (hit) | **0.77–0.84** — plummap ahead |
+| put (new key) | 0.87–1.00 — a tie, and it moved with device state |
+| put (update existing) | 1.04–1.13 — the baseline is ahead |
+| get (miss) | 1.05–1.41 — the baseline is ahead |
+
+The miss column is the interesting one: a 16-byte slot with only a tag has to
+follow the arena pointer before it can reject a candidate, while the 32-byte
+slot compares a stored 64-bit hash in place. Sharing one word between the
+length (20 bits) and a 12-bit fingerprint closed most of that gap — without it
+the miss ratio was 1.41 — and the remaining difference is the price of the
+half-size slot, which is what makes the hit path win. Recorded as measured,
+not tuned until it looks good: the next change has to beat these numbers.
+
+The map is single-threaded on purpose. A lock on every `get` would make it
+slower than the Swiss table it is measured against, and its callers usually
+own their map; wrap the calls that are actually shared rather than paying for
+a lock nobody needed.
+
 ## Benchmarks vs the field
 
 Methodology (`bench_compete.c`): two harnesses, order-randomized (size,
@@ -416,7 +485,7 @@ the pinning caveat above).
 
 ## Testing
 
-`make test` builds everything and runs the quality gate (11 binaries):
+`make test` builds everything and runs the quality gate (13 binaries):
 
 | Gate | What it checks |
 |------|----------------|
@@ -427,9 +496,11 @@ the pinning caveat above).
 | `test_edge` | path-boundary keys, pattern keys, tiny/long key extremes |
 | `test_extensive` | broad sanity/chi²/avalanche matrix + throughput spot checks |
 | `test_hybrid` | `hybrid_intern.h`: roundtrip/dedup/boundaries, 8-thread concurrent intern of one set, evict/gen invalidation, evict-during-resolve (TOCTOU) |
-| `test_hybrid_security` (ASan/UBSan) | malformed/out-of-range/tier-mismatched/free-slot handles, 65,536-byte length roundtrip/dedup, oversized-length rejection, invalid pool ids, AVX2 tail bounds |
+| `test_hybrid_security` (ASan/UBSan) | forged handle OFFSETS past the chunk cap (read and evict), a forged prefix length at a valid location, malformed/out-of-range/tier-mismatched/free-slot handles, 65,536-byte length roundtrip/dedup, oversized-length rejection, invalid pool ids, AVX2 tail bounds |
 | `test_hybrid_lifecycle` (ASan/UBSan) | delete semantics: evict/intern churn does not exhaust the table, dedup survives an eviction, deleted slots are reused, scratch tier survives epoch churn, stale handles resolve `NULL` |
 | `test_mt_chunk` (plain build, no ASan) | 8 threads x 480k disjoint strings across an arena chunk boundary under contention; every handle resolved and its bytes recomputed. Fails on any build that takes the arena chunk bookkeeping outside the pool lock |
+| `test_epoch_race` (ASan/UBSan) | 4 readers inside `hybrid_str`/`intern_scratch` against 400 epoch boundaries: the boundary must not free memory a reader can still name. Fails on the old free-on-boundary reclaim with heap-use-after-free |
+| `test_map` (ASan/UBSan) | `plummap.h` against a plain-array model: update across a grow without re-copying the key, tombstone reuse, delete keeping neighbours resolvable, iteration exactly once per live entry, 200k random ops, the 20-bit key limit |
 
 Standalone suite, built by `make all` and run by CI:
 
@@ -469,14 +540,15 @@ cmake -B build && cmake --build build -j
 
 ## Status
 
-**v1.2.0** (2026-09-11) — two headers, both MPL-2.0: `plumshash.h` (the hash)
-and `hybrid_intern.h` (v1.0.0, the intern pool).
+**v1.3.0** — three headers, all MPL-2.0: `plumshash.h` (the hash),
+`hybrid_intern.h` (the intern pool) and `plummap.h` (the key → value map).
 
 | Version | Change |
 |---------|--------|
 | v1.0.0 | one header, 5 measured paths (113-384B was 7-lane/112B) |
 | v1.1.0 | 113-384B becomes 3-lane/48B mum — 20-33% faster in that window |
 | v1.2.0 | `hybrid_intern.h`: two-tier intern pool on the same hash |
+| v1.3.0 | `plummap.h`: the second table structure (key → value); the epoch boundary reclaimed by reset instead of free; handle offsets bounds-checked |
 
 Benchmarked on one SoC, one compiler, one input pattern. Verify on your
 target hardware before trusting it in production.
