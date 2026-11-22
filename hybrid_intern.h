@@ -14,7 +14,7 @@
  *
  *   EPOCHS (e-mesh):
  *     hybrid_epoch_end() invalidates every live scratch entry (gen bumped)
- *     and returns the T0 bump arena to its base in one bulk free — no
+ *     and returns the T0 bump arena to its base in one bulk reset — no
  *     per-entry work, no caller evict. Stale scratch handles resolve to NULL
  *     afterward. This is the e-mesh boundary distilled: a quiescent point
  *     where all scratch state is provably dropped.
@@ -30,8 +30,13 @@
  * old one is retired, not freed) and arena chunks are never unmapped until
  * the pool is destroyed — the epoch boundary resets the T0 bump to its base
  * instead of freeing the chunks, which is what makes the lock-free read
- * sound rather than merely fast. Handles are NaN-boxed {pos | gen | pool
- * | tier}.
+ * sound rather than merely fast. Handles are NaN-boxed {pool | epoch | gen |
+ * chunk | offset}.
+ *
+ * Resolve with hybrid_str() when the pointer is used immediately, and with
+ * hybrid_copy() when the bytes have to be right: hybrid_copy copies and
+ * then re-validates, so a boundary or an evict that recycles the location
+ * mid-call gives a failure instead of another string's bytes.
  *
  * Use:
  *   #define PLUMSHASH_IMPLEMENTATION
@@ -1023,6 +1028,19 @@ static inline int _pool_claim(const IpTable *t, uint32_t slot, int *was_deleted)
     return 1;
 }
 
+/* The generation stamped into a published entry, and into the handle that
+ * names it.
+ *
+ * The handle's epoch field is 10 bits, so a pool that bumps its epoch on
+ * every boundary wraps after 1024 of them — and an old handle would then
+ * compare equal to a live one again. The generation is the second half of
+ * the identity: it rolls once per 1024 boundaries, so a handle stays exact
+ * for 1024 * 256 boundaries. It is stored in the prefix's 8-bit gen field,
+ * which `pool_evict` already bumps to invalidate one entry. */
+static inline uint16_t _pool_gen(const Pool *p, uint8_t tier) {
+    return (uint16_t)((p->epoch[tier == TIER_T1 ? 1 : 0] >> 10) & 0xFFu);
+}
+
 /* Write the entry into a slot we own and publish it: the ctrl byte goes
  * from RESERVED to OCCUPIED, and it is written LAST so a reader that sees
  * OCCUPIED also sees the slot and the string bytes. */
@@ -1034,6 +1052,10 @@ static SF_Handle _pool_publish_claimed(Pool *p, const IpTable *t, uint32_t slot,
     __atomic_store_n(&t->slots[slot], sl, __ATOMIC_RELAXED);
     Arena *ar = tier == TIER_T1 ? &p->t1 : &p->t0;
     IpPrefix *pfx = (IpPrefix *)(ar->chunk_data[cid & IR_CHUNK_INDEX] + off);
+    /* Stamp the write generation before the entry goes live: the handle's
+     * gen field and the prefix's must agree, and the cycle roll in
+     * _pool_gen is what keeps handles exact past 1024 epoch boundaries. */
+    pfx->lo = (pfx->lo & 0xFFFFFu) | ((uint32_t)_pool_gen(p, tier) << 20);
     pfx->hi = slot;
     __atomic_store_n(&t->ctrl[slot], IP_HASH_TAG(h), __ATOMIC_RELEASE);
     /* Under the lock the writers are serialised: a load + a relaxed
@@ -1045,7 +1067,7 @@ static SF_Handle _pool_publish_claimed(Pool *p, const IpTable *t, uint32_t slot,
     uint16_t chunk = (uint16_t)((tier == TIER_T1 ? IR_CHUNK_TIER : 0u) |
                                 (cid & IR_CHUNK_INDEX));
     return _encode_handle(p->pool_id, p->epoch[tier == TIER_T1 ? 1 : 0],
-                           1, chunk, off);
+                           _pool_gen(p, tier), chunk, off);
 }
 
 /* The locked path: everything under the pool lock. Used by the scratch
@@ -1311,13 +1333,14 @@ static const char *pool_str(Pool *p, SF_Handle h, uint32_t *len_out) {
     uint8_t tier = (chunk & IR_CHUNK_TIER) ? TIER_T1 : TIER_T0;
     uint8_t index = (uint8_t)(chunk & IR_CHUNK_INDEX);
     /* The epoch catches a handle whose tier was cleared at an epoch
-     * boundary; the generation catches an evicted location. */
-    if (_handle_epoch(h) != p->epoch[tier == TIER_T1 ? 1 : 0]) return NULL;
+     * boundary; the generation catches an evicted location and a wrap of
+     * the 10-bit epoch field. */
+    if (_handle_epoch(h) != (p->epoch[tier == TIER_T1 ? 1 : 0] & 0x3FFu)) return NULL;
     const Arena *a = tier == TIER_T1 ? &p->t1 : &p->t0;
     const uint8_t *base = _arena_at(a, index, _handle_offset(h));
     if (!base) return NULL;
     const IpPrefix *pfx = (const IpPrefix *)base;
-    if (IP_PREFIX_GEN(pfx) != (uint32_t)_handle_gen(h)) return NULL;
+    if (IP_PREFIX_GEN(pfx) != ((uint32_t)_handle_gen(h) & 0xFFu)) return NULL;
     uint32_t len = IP_PREFIX_LEN(pfx);
     /* The length came out of the same forged location, so it is not a
      * bound — the chunk cap is. Without this a handle whose prefix holds
@@ -1328,29 +1351,79 @@ static const char *pool_str(Pool *p, SF_Handle h, uint32_t *len_out) {
     return (const char *)(base + sizeof(IpPrefix));
 }
 
+/* The resolve whose answer the caller can trust: a COPY, validated after it
+ * is made. `pool_str` hands out a pointer, and an epoch boundary or an
+ * evict can recycle that location between the resolve and the caller's own
+ * memcpy — the copy is then silently the new occupant's bytes. Copying
+ * first and re-checking the epoch and the generation afterwards makes the
+ * wrong-bytes case impossible: the caller keeps either the exact bytes or
+ * a 0.
+ *
+ * Returns true and sets *len_out when the copy is exact. False when the
+ * handle is stale, evicted, forged, or the buffer is too small (use
+ * hybrid_str's length first if that matters). An empty string succeeds with
+ * a length of 0 — which is why this returns a bool rather than the length. */
+static bool pool_copy(Pool *p, SF_Handle h, char *dst, uint32_t cap, uint32_t *len_out) {
+    if (!dst) return false;
+    uint32_t len = 0;
+    const char *s = pool_str(p, h, &len);
+    if (!s || len > cap) return false;
+    if (len) memcpy(dst, s, len);
+
+    /* Re-validate the location the bytes came from. Cheap: the fields are
+     * already in registers, and it is one compare per tier. */
+    uint16_t chunk = _handle_chunk(h);
+    uint8_t tier = (chunk & IR_CHUNK_TIER) ? TIER_T1 : TIER_T0;
+    if (_handle_epoch(h) != (p->epoch[tier == TIER_T1 ? 1 : 0] & 0x3FFu)) return false;
+    const Arena *a = tier == TIER_T1 ? &p->t1 : &p->t0;
+    uint8_t index = (uint8_t)(chunk & IR_CHUNK_INDEX);
+    const uint8_t *base = _arena_at(a, index, _handle_offset(h));
+    if (!base) return false;
+    const IpPrefix *pfx = (const IpPrefix *)base;
+    if (IP_PREFIX_GEN(pfx) != ((uint32_t)_handle_gen(h) & 0xFFu)) return false;
+    if (IP_PREFIX_LEN(pfx) != len) return false;
+    if (len_out) *len_out = len;
+    return true;
+}
+
 /* e-mesh epoch boundary: auto-clear the scratch (T0) tier. Every live T0
  * entry's slot is invalidated (gen bumped) and the T0 bump arena returns to
  * its base in one bulk reset — no per-entry work, no caller evict. Stale
  * scratch handles resolve to NULL afterward. Returns the number of scratch
  * entries cleared (0 means the caller had no live scratch at the boundary).
  *
- * CONCURRENCY: this is a QUISCENT-POINT operation, and the guarantee is
- * about memory, not about identity. Racing it cannot fault — T0's chunks
- * stay mapped, so a reader inside a resolve or holding a pointer reads
- * whatever now occupies that offset instead of freed memory (which is what
- * it used to do: `test_epoch_race.c` aborts on the old free-on-boundary
- * code). But a range reserved by an insert that is still in flight is
- * handed out again by the reset, so a handle written across the boundary
- * can resolve to a DIFFERENT string, or to the middle of one. Cross the
- * boundary where the tier is provably dead — that is what makes the epoch
- * field meaningful — and the answers are exact. */
+ * CONCURRENCY — three separate guarantees, because they used to be confused:
+ *
+ *   writers   The reset holds the pool lock, and every T0 insert holds it
+ *             for its reservation and its publish, so no scratch write can
+ *             straddle the boundary. There is no in-flight T0 range to
+ *             hand out twice.
+ *
+ *   memory    Racing it cannot fault. T0's chunks stay mapped and the
+ *             boundary only moves each bump back to 0, so a reader inside a
+ *             lock-free probe reads whatever now occupies that offset
+ *             instead of freed memory — which is what it used to read:
+ *             `test_epoch_race.c` aborts on the old free-on-boundary code.
+ *
+ *   identity  A handle minted before the boundary is rejected after it by
+ *             the epoch field (10 bits) plus the cycle generation (8 bits
+ *             in the prefix, see _pool_gen) — exact for 1024 * 256
+ *             boundaries. Handles minted after it name the new epoch's
+ *             bytes. The one thing the boundary can do to a *reader* is
+ *             recycle the bytes under a pointer it already handed out, so
+ *             `hybrid_str` is only safe to use immediately; `hybrid_copy`
+ *             copies and then re-validates, and returns the exact bytes or
+ *             a failure — never another string's bytes.
+ */
 static uint32_t pool_epoch_end(Pool *p) {
     uint32_t cleared = 0;
     _lock(&p->lock);
     _seq_begin(&p->seq);
     /* Bump the scratch epoch FIRST: every live scratch handle becomes
-     * stale in one step, before the arena it points into is released. */
-    p->epoch[0] = (p->epoch[0] + 1u) & 0xFFFu;
+     * stale in one step, before the arena it points into is released. The
+     * counter is monotonic; the handle carries its 10 low bits and the
+     * prefix carries its cycle (see _pool_gen). */
+    p->epoch[0]++;
     const IpTable *t = atomic_load_explicit(&p->table, memory_order_relaxed);
     for (uint32_t i = 0; i < t->M; i++) {
         uint8_t ctrl = __atomic_load_n(&t->ctrl[i], __ATOMIC_ACQUIRE);
@@ -1450,6 +1523,15 @@ static void hybrid_evict(HybridPool *hp, SF_Handle h) {
 static const char *hybrid_str(HybridPool *hp, SF_Handle h, uint32_t *len_out) {
     if (!_handle_valid(h)) return NULL;
     return pool_str(_tier_pool(hp, h), h, len_out);
+}
+
+/* Exact bytes or 0: the resolve that survives a racing epoch boundary or
+ * evict (see pool_copy). Use this when the answer has to be right, and
+ * hybrid_str when the pointer is used immediately. */
+static bool hybrid_copy(HybridPool *hp, SF_Handle h, char *dst, uint32_t cap,
+                         uint32_t *len_out) {
+    if (!_handle_valid(h)) return false;
+    return pool_copy(_tier_pool(hp, h), h, dst, cap, len_out);
 }
 
 /* auto-clear both pools' scratch tiers; returns the total cleared */

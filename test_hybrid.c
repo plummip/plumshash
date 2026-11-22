@@ -177,6 +177,59 @@ static int phase5(void) {
     return 0;
 }
 
+/* hybrid_copy: the resolve whose answer stays right when a boundary or an
+ * evict recycles the location under it. */
+static int phase6(void) {
+    HybridPool *cp = hybrid_create(6, 64, 64);
+    char out[128];
+    uint32_t len = 0;
+
+    SF_Handle a = hybrid_intern(cp, "copy-me-stable", 15);
+    if (!hybrid_copy(cp, a, out, sizeof out, &len) || len != 15 ||
+        memcmp(out, "copy-me-stable", 15) != 0) {
+        fprintf(stderr, "phase6: stable copy\n"); return 1;
+    }
+
+    SF_Handle s = hybrid_intern_scratch(cp, "copy-me-scratch", 16);
+    if (!hybrid_copy(cp, s, out, sizeof out, &len) || len != 16 ||
+        memcmp(out, "copy-me-scratch", 16) != 0) {
+        fprintf(stderr, "phase6: scratch copy\n"); return 1;
+    }
+
+    /* Too small is a failure, not a truncated write. */
+    if (hybrid_copy(cp, a, out, 14, &len)) { fprintf(stderr, "phase6: short cap accepted\n"); return 1; }
+
+    /* An empty string succeeds with length 0 (the reason it returns bool). */
+    SF_Handle e = hybrid_intern(cp, "", 0);
+    if (!hybrid_copy(cp, e, out, sizeof out, &len) || len != 0) {
+        fprintf(stderr, "phase6: empty string\n"); return 1;
+    }
+
+    /* Evicted: the generation no longer matches, so the copy fails rather
+     * than returning the bytes of whatever takes the slot next. */
+    hybrid_evict(cp, a);
+    if (hybrid_copy(cp, a, out, sizeof out, &len)) { fprintf(stderr, "phase6: copy after evict\n"); return 1; }
+
+    /* A boundary leaves the scratch handle stale: hybrid_str and hybrid_copy
+     * must agree that it is gone, and the stable entry must still copy. */
+    hybrid_epoch_end(cp);
+    if (hybrid_str(cp, s, NULL) != NULL || hybrid_copy(cp, s, out, sizeof out, &len)) {
+        fprintf(stderr, "phase6: scratch copy survived the boundary\n"); return 1;
+    }
+    SF_Handle st = hybrid_intern(cp, "still-here", 10);
+    if (!hybrid_copy(cp, st, out, sizeof out, &len) || len != 10 ||
+        memcmp(out, "still-here", 10) != 0) {
+        fprintf(stderr, "phase6: stable copy after boundary\n"); return 1;
+    }
+
+    /* Forged and null handles are refused, not dereferenced. */
+    if (hybrid_copy(cp, SF_NULL, out, sizeof out, &len)) { fprintf(stderr, "phase6: null handle\n"); return 1; }
+    if (hybrid_copy(cp, st, NULL, 0, &len)) { fprintf(stderr, "phase6: null buffer\n"); return 1; }
+
+    hybrid_destroy(cp);
+    return 0;
+}
+
 int main(void) {
     /* INJECTIVE content: an 8-byte tag unique to i (no two strings collide)
      * + a filler pattern. Lengths 8..192 cover both pools. */
@@ -222,6 +275,7 @@ int main(void) {
     if (phase3()) return 1;
     if (phase4()) return 1;
     if (phase5()) return 1;
+    if (phase6()) return 1;
 
     hybrid_print_stats(hp);
     hybrid_destroy(hp);

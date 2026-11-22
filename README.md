@@ -139,6 +139,7 @@ opaque: do not read it as a float (it is not NaN-boxed any more).
 | `SF_Handle hybrid_intern(HybridPool*, const char *s, uint32_t len)` | T1 stable — dedup, lives until destroy |
 | `SF_Handle hybrid_intern_scratch(HybridPool*, const char *s, uint32_t len)` | T0 — dropped in bulk at the epoch boundary |
 | `const char *hybrid_str(HybridPool*, SF_Handle, uint32_t *len_out)` | zero-copy; `len_out` may be `NULL`; `NULL` return = stale/invalid handle |
+| `bool hybrid_copy(HybridPool*, SF_Handle, char *dst, uint32_t cap, uint32_t *len_out)` | copies, then re-validates: exact bytes or `false`, never another string's bytes |
 | `uint32_t hybrid_epoch_end(HybridPool*)` | clears both scratch tiers, returns entries cleared |
 | `void hybrid_evict(HybridPool*, SF_Handle)` | explicit single-entry drop |
 | `void hybrid_destroy(HybridPool*)` | frees both tiers and their arenas |
@@ -162,11 +163,21 @@ opaque: do not read it as a float (it is not NaN-boxed any more).
 - The size hints passed to `hybrid_create()` are bounded by
   `HYBRID_INTERN_MAX_ENTRIES` (1M entries per pool). A larger hint returns
   `NULL` instead of sizing a table from an overflowed product.
-- `hybrid_epoch_end()` is a reclamation boundary for T0 storage. Callers must
-  ensure no thread is still consuming a T0 pointer returned by `hybrid_str()`
-  when the boundary runs. The zero-copy pointer must not be used after that
-  boundary; use external quiescence (or a future pinned/copying API) when
-  readers and epoch boundaries can overlap.
+- `hybrid_epoch_end()` is a reclamation boundary for T0 storage, and the
+  boundary takes the pool lock, so no scratch write can straddle it. It does
+  not free memory: the chunks stay mapped and each bump returns to base,
+  which is what makes a racing lock-free *read* sound instead of a
+  use-after-free. What the boundary can still do is recycle the bytes under a
+  pointer `hybrid_str()` already handed out, so that pointer must not be used
+  across a boundary. Use `hybrid_copy()` when readers and boundaries
+  overlap: it copies first and re-checks the epoch and generation afterwards,
+  so the caller gets the exact interned bytes or a failure.
+- Handle identity is exact for 1024 × 256 epoch boundaries: the epoch is 10
+  bits in the handle and the wrap is carried by an 8-bit cycle generation
+  stamped into the entry (`_pool_gen`). Past that, an old handle can alias a
+  live one — a documented bound rather than a silent reset, which is what a
+  12-bit counter compared against a 10-bit field used to give after 1024
+  boundaries (every newly minted scratch handle failed its own check).
 - Deleting a slot leaves a **tombstone**: the probe chain runs past it, so a
   string sitting further down the same chain is still found after a
   neighbouring entry is evicted or cleared at an epoch boundary (a plain
@@ -526,11 +537,11 @@ the pinning caveat above).
 | `test_security` | multicollision bound, seed recovery attempt, differential, whitening bypass, strict avalanche, hash-flooding, length extension |
 | `test_edge` | path-boundary keys, pattern keys, tiny/long key extremes |
 | `test_extensive` | broad sanity/chi²/avalanche matrix + throughput spot checks |
-| `test_hybrid` | `hybrid_intern.h`: roundtrip/dedup/boundaries, 8-thread concurrent intern of one set, evict/gen invalidation, evict-during-resolve (TOCTOU) |
+| `test_hybrid` | `hybrid_intern.h`: roundtrip/dedup/boundaries, 8-thread concurrent intern of one set, evict/gen invalidation, evict-during-resolve (TOCTOU), `hybrid_copy` exact-or-fail across evict and boundary |
 | `test_hybrid_security` (ASan/UBSan) | forged handle OFFSETS past the chunk cap (read and evict), a forged prefix length at a valid location, malformed/out-of-range/tier-mismatched/free-slot handles, 65,536-byte length roundtrip/dedup, oversized-length rejection, invalid pool ids, AVX2 tail bounds |
 | `test_hybrid_lifecycle` (ASan/UBSan) | delete semantics: evict/intern churn does not exhaust the table, dedup survives an eviction, deleted slots are reused, scratch tier survives epoch churn, stale handles resolve `NULL` |
 | `test_mt_chunk` (plain build, no ASan) | 8 threads x 480k disjoint strings across an arena chunk boundary under contention; every handle resolved and its bytes recomputed. Fails on any build that takes the arena chunk bookkeeping outside the pool lock |
-| `test_epoch_race` (ASan/UBSan) | 4 readers inside `hybrid_str`/`intern_scratch` against 400 epoch boundaries: the boundary must not free memory a reader can still name. Fails on the old free-on-boundary reclaim with heap-use-after-free |
+| `test_epoch_race` (ASan/UBSan) | 4 readers inside `hybrid_str`/`hybrid_copy`/`intern_scratch` against 400 epoch boundaries, then 1100 more to cross the 10-bit epoch wrap: the boundary must not free memory a reader can still name, every copy must be the exact bytes or 0, and the scratch tier must still resolve after the wrap. Fails on the old free-on-boundary reclaim (heap-use-after-free) and on an unmasked epoch compare |
 | `test_map` (ASan/UBSan) | `plummap.h` against a plain-array model: update across a grow without re-copying the key, tombstone reuse, delete keeping neighbours resolvable, iteration exactly once per live entry, 200k random ops, the 20-bit key limit |
 
 Standalone suite, built by `make all` and run by CI:
