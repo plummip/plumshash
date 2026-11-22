@@ -32,7 +32,7 @@ TESTS    := test_sanitize test_quality test_comb16 test_security test_headers \
 BENCHES  := bench_compete test_speed bench_hybrid bench_swiss bench_map
 BINS     := $(TESTS) $(BENCHES)
 
-.PHONY: all test bench rudp rudp-test clean
+.PHONY: all test bench rudp rudp-test mutate-map clean
 
 all: $(BINS)
 
@@ -166,6 +166,12 @@ bench: bench_compete test_speed bench_hybrid bench_swiss
 	./bench_hybrid
 	@echo "  -> intern pool vs a Swiss table (same process, same hash)"
 	./bench_swiss
+
+# Mutation gates: reintroduce a known defect and require the suite to fail.
+# The map's suite is the one with a script so far (see also
+# examples/rudp/mutate.sh for the reliable-UDP model).
+mutate-map: plummap.h test_map.c plumshash.h
+	sh mutate_map.sh
 
 clean:
 	rm -f $(BINS) examples/rudp/test_rudp examples/rudp/rudp

@@ -120,7 +120,11 @@ static void test_tombstones(void) {
     }
     CHECK("del_lookups_correct", ok);
 
-    /* Reinsert the deleted half: every slot must be found again. */
+    /* Reinsert the deleted third: every tombstone must be CLAIMED, not
+     * stepped over. If the map allocated a fresh slot for each one the
+     * table would have to grow and the tombstone count would stay put, so
+     * both numbers pin the reuse claim. */
+    uint32_t slots_before = pl_map_stats(m).slots;
     for (int i = 0; i < N; i += 3) {
         int n = snprintf(key, sizeof key, "t-%d", i);
         pl_map_put(m, key, (uint32_t)n, (uint64_t)(i + 100000), NULL);
@@ -131,6 +135,8 @@ static void test_tombstones(void) {
 
     PlMapStats st = pl_map_stats(m);
     CHECK("tombstones_bounded", st.tombstones * 4u < st.slots);
+    CHECK("reinsert_reused_slots", st.slots == slots_before);
+    CHECK("reinsert_tombs_cleared", st.tombstones == 0);
     pl_map_free(m);
 }
 

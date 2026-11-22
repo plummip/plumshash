@@ -23,7 +23,10 @@ bench_compete
 test_speed
 bench_hybrid
 bench_swiss
+bench_map
 bench_plums
+test_epoch_race
+test_map
 
 # ── Tooling ──────────────────────────────────────────────────────────────
 compile_commands.json
@@ -43,9 +46,5 @@ smhasher/
 
 # ── Python ───────────────────────────────────────────────────────────────
 __pycache__/
-test_epoch_race
-test_map
-bench_map
 examples/rudp/test_rudp
 examples/rudp/rudp
-build/

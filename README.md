@@ -542,7 +542,16 @@ the pinning caveat above).
 | `test_hybrid_lifecycle` (ASan/UBSan) | delete semantics: evict/intern churn does not exhaust the table, dedup survives an eviction, deleted slots are reused, scratch tier survives epoch churn, stale handles resolve `NULL` |
 | `test_mt_chunk` (plain build, no ASan) | 8 threads x 480k disjoint strings across an arena chunk boundary under contention; every handle resolved and its bytes recomputed. Fails on any build that takes the arena chunk bookkeeping outside the pool lock |
 | `test_epoch_race` (ASan/UBSan) | 4 readers inside `hybrid_str`/`hybrid_copy`/`intern_scratch` against 400 epoch boundaries, then 1100 more to cross the 10-bit epoch wrap: the boundary must not free memory a reader can still name, every copy must be the exact bytes or 0, and the scratch tier must still resolve after the wrap. Fails on the old free-on-boundary reclaim (heap-use-after-free) and on an unmasked epoch compare |
-| `test_map` (ASan/UBSan) | `plummap.h` against a plain-array model: update across a grow without re-copying the key, tombstone reuse, delete keeping neighbours resolvable, iteration exactly once per live entry, 200k random ops, the 20-bit key limit |
+| `test_map` (ASan/UBSan) | `plummap.h` against a plain-array model: update across a grow without re-copying the key, tombstone reuse (proved by the slot count and the tombstone count after reinserting), delete keeping neighbours resolvable, iteration exactly once per live entry, 200k random ops, the 20-bit key limit |
+
+`test_map` also has its own mutation gate — `make mutate-map` (or
+`sh mutate_map.sh`) reintroduces seven defects one at a time (key bytes not
+copied, a delete that writes EMPTY and cuts the probe chain, a delete that
+leaves the count alone, a grow that re-places a slot at the wrong arena
+coordinate, an insert that steps over a tombstone, an off-by-one stored
+length, iteration that skips half the table) and asserts the suite FAILS on
+each. The load threshold is left alone on purpose: growing at 100% instead
+of 75% is slower, not wrong.
 
 Standalone suite, built by `make all` and run by CI:
 

@@ -257,7 +257,9 @@ static bool _pl_arena_alloc(PlMap *m, uint32_t len, uint32_t *loc_out) {
     if (!need) need = 8u;
     PlArena *a = &m->arena;
     PlChunk *c = a->chunks[a->cur];
-    if (!c || c->bump > c->cap || need > c->cap - (c->bump > c->cap ? c->cap : c->bump)) {
+    /* `bump` never exceeds `cap` (the reservation below keeps it inside), so
+     * the remaining-room test needs no clamp of its own. */
+    if (!c || c->bump > c->cap || need > c->cap - c->bump) {
         /* Append a chunk. The cap doubles to the size of the request, but a
          * key must fit ONE chunk because the slot names (chunk, offset). */
         if (a->n_chunks && a->n_chunks < PL_MAP_MAX_CHUNKS) {
@@ -462,22 +464,25 @@ static bool pl_map_put(PlMap *m, const char *key, uint32_t klen, uint64_t value,
         if (sc.insert == UINT32_MAX) return false;
     }
 
-    /* A new key: copy it, then claim the slot. The copy happens before the
-     * slot is published so a concurrent reader (not allowed here, but a
-     * re-entrant callback might) never sees a slot with a dangling loc. */
+    /* A new key: copy it, then claim the slot. The ctrl byte is written
+     * LAST, exactly as the pool publishes: a reader that is allowed to
+     * observe this slot must see the copy and the coordinates before it
+     * sees an occupied ctrl. (The map is documented single-threaded, but
+     * computing the slot fields first costs nothing and removes the one
+     * ordering rule a lock-free reader would need.) */
     uint32_t loc = 0;
     if (!_pl_arena_alloc(m, klen, &loc)) return false;
     if (klen) memcpy(m->arena.chunks[PL_LOC_CHUNK(loc)]->data + PL_LOC_OFFSET(loc), key, klen);
 
     if (old) *old = 0;
     uint8_t was = m->table->ctrl[sc.insert];
-    if (was == PL_CTRL_DELETED) {
-        if (m->n_tombs) m->n_tombs--;
-    }
-    m->table->ctrl[sc.insert] = _pl_tag(h);
     m->table->slots[sc.insert].key_loc = loc;
     m->table->slots[sc.insert].key_lf = PL_LF_MAKE(klen, PL_HASH_FP(h));
     m->table->slots[sc.insert].value = value;
+    m->table->ctrl[sc.insert] = _pl_tag(h);
+    if (was == PL_CTRL_DELETED) {
+        if (m->n_tombs) m->n_tombs--;
+    }
     m->n_entries++;
 
     uint64_t load = (uint64_t)(m->n_entries + m->n_tombs) * PL_LOAD_DEN;
