@@ -28,7 +28,7 @@ BENCHFLAGS := -falign-functions=64 -falign-loops=32
 
 TESTS    := test_sanitize test_quality test_comb16 test_security test_headers \
             smhasher_plums test_edge test_extensive test_hybrid test_hybrid_security \
-            test_hybrid_lifecycle
+            test_hybrid_lifecycle test_mt_chunk
 BENCHES  := bench_compete test_speed bench_hybrid bench_swiss
 BINS     := $(TESTS) $(BENCHES)
 
@@ -68,6 +68,14 @@ test_hybrid: test_hybrid.c plumshash.h hybrid_intern.h
 test_hybrid_security: test_hybrid_security.c plumshash.h hybrid_intern.h
 	$(CC) -O1 -g -march=native -pthread -fsanitize=address,undefined \
 		-fno-sanitize-recover=all -o $@ test_hybrid_security.c
+
+# Concurrent inserts ACROSS an arena chunk boundary: the chunk bookkeeping
+# (n_chunks, chunks[], cur_chunk) must be under the pool lock, or two threads
+# are handed the same chunk id and one chunk's strings resolve into the
+# other's. This is the one test that fails on a plain `clang -O2` build, so
+# it runs there (ASan serialises timing and hides the window).
+test_mt_chunk: test_mt_chunk.c plumshash.h hybrid_intern.h
+	$(CC) $(CFLAGS) -pthread -o $@ test_mt_chunk.c
 
 # Slot lifecycle: evict/epoch delete semantics (tombstones), dedup across a
 # deleted slot, and churn that must not exhaust the table.
@@ -114,6 +122,7 @@ test: all
 	./test_hybrid | tail -1
 	ASAN_OPTIONS=detect_leaks=0 ./test_hybrid_security | tail -1
 	ASAN_OPTIONS=detect_leaks=0 ./test_hybrid_lifecycle | tail -1
+	./test_mt_chunk | tail -1
 
 # Benchmarks. `bench` writes the published min-of-7 tables to bench_results.txt
 # (gitignored) and then raw bandwidth from test_speed. Override the run count

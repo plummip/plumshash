@@ -119,8 +119,9 @@ or a long pool; each pool carries its own T0/T1 pair and its own arena. All
 string bytes live in immutable bump arenas, so `hybrid_str()` is zero-copy —
 it returns a pointer, valid until pool destroy (T1) or the epoch boundary
 (T0). Reads are lock-free, writes are serialized by a per-pool spinlock (the
-critical sections are a slot claim or a table rebuild, so a futex round trip
-costs more than the work it protects), and a
+critical sections are a slot claim, an arena chunk append or a table rebuild,
+so a futex round trip costs more than the work it protects; the string copy
+itself runs *outside* the lock, into a range reserved with an atomic bump), and a
 handle is an opaque 64-bit **location** — `{magic | pool | epoch | gen |
 chunk | offset}` (`SF_Handle`, `SF_NULL`) — that names a spot in the arena, not
 a slot in the table. A lookup therefore touches the arena only: the table is
@@ -225,7 +226,13 @@ full-width-length, oversized-length, pool-id, and AVX2 boundary regressions
 under ASan/UBSan. `test_hybrid_lifecycle` covers the delete semantics:
 tombstoned slots keep the probe chain intact (dedup survives an eviction),
 the next insert reuses the deleted slot, evict/intern churn never exhausts
-the table, and stale handles resolve `NULL`. See [Testing](#testing).
+the table, and stale handles resolve `NULL`. `test_mt_chunk` is the one test
+that must run on a plain (non-ASan) build: 8 threads intern 480k disjoint
+strings into a pool whose first chunk is deliberately small, so the arena's
+chunk boundary is crossed under contention; every handle is then resolved and
+its bytes recomputed. It is the regression test for the insert path taking
+any part of the arena's chunk bookkeeping outside the lock (see §4.5 of the
+spec) — ASan serialises timing and hides that window. See [Testing](#testing).
 
 ### Intern pool vs a Swiss table
 
@@ -238,7 +245,11 @@ unsafe: it has no lock, no atomics, and no handle. The pool has all three.
 (clang -O3 `-march=native -mno-outline-atomics` — see the Makefile note on why
 the atomics are inlined), 14 interleaved runs; the ratio is measured *inside*
 one process, so the phone's clock drift hits both halves equally (the ratio
-still moves by about +/-0.03 between runs):
+still moves by about +/-0.03 between runs). The run is pinned to CPU 0 — a
+silver core on a big.LITTLE phone, which is slower but reproducible;
+`BS_CPU=7 ./bench_swiss` pins a prime core instead, and the printed
+`bench pinned_cpu=` line says which one a result came from. Do not compare
+absolute ns across cores or across device states, only the in-process ratio:
 
 | path | pool | Swiss table | ratio (pool / swiss) |
 |------|------|-------------|----------------------|
@@ -405,7 +416,7 @@ the pinning caveat above).
 
 ## Testing
 
-`make test` builds everything and runs the quality gate (9 binaries):
+`make test` builds everything and runs the quality gate (11 binaries):
 
 | Gate | What it checks |
 |------|----------------|
@@ -418,6 +429,7 @@ the pinning caveat above).
 | `test_hybrid` | `hybrid_intern.h`: roundtrip/dedup/boundaries, 8-thread concurrent intern of one set, evict/gen invalidation, evict-during-resolve (TOCTOU) |
 | `test_hybrid_security` (ASan/UBSan) | malformed/out-of-range/tier-mismatched/free-slot handles, 65,536-byte length roundtrip/dedup, oversized-length rejection, invalid pool ids, AVX2 tail bounds |
 | `test_hybrid_lifecycle` (ASan/UBSan) | delete semantics: evict/intern churn does not exhaust the table, dedup survives an eviction, deleted slots are reused, scratch tier survives epoch churn, stale handles resolve `NULL` |
+| `test_mt_chunk` (plain build, no ASan) | 8 threads x 480k disjoint strings across an arena chunk boundary under contention; every handle resolved and its bytes recomputed. Fails on any build that takes the arena chunk bookkeeping outside the pool lock |
 
 Standalone suite, built by `make all` and run by CI:
 

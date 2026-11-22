@@ -127,7 +127,7 @@ Four phases, each independently shippable and gated.
 | **1** | `bench_hybrid.c` — the measurement harness | none |
 | **2** | table redesign: ctrl array + SIMD group probe + 8-byte slots | medium |
 | **3** | location-carrying handle → 1-miss lookups, table rehashable | medium |
-| **4** | lock-free insert path (CAS), replacing the per-pool mutex | high |
+| **4** | insert path: probe without the lock, string copy outside it (`_arena_alloc`'s chunk bookkeeping stays inside — see §4.5) | high |
 
 Phase 0 is a prerequisite for the rest: phases 2–4 all rewrite the probe, and
 the tombstone model has to be right before it is moved.
@@ -317,17 +317,17 @@ was fixed at `hybrid_create()`. A location handle has no such constraint:
 the table is now free to be rehashed or resized at any time, because no
 handle points into it.
 
-### 4.5 Phase 4 — insert path  *(landed in a safe form; the CAS variant stays open)*
+### 4.5 Phase 4 — insert path  *(landed: one-gather probe, copy outside the lock, chunk bookkeeping under it)*
 
 The mutex is the throughput ceiling: every intern used to take the pool lock
 for the whole probe, the arena allocation and the string copy.
 
 **Landed (phase 4a):** for the **stable tier** (T1) the probe now runs
-*without* the mutex and the string copy happens *outside* it — the arena bump
-allocator is atomic, and the copy is the expensive part of an insert. Only the
-slot claim stays under the lock, and the claim re-probes so that a string
-inserted concurrently by another thread still resolves to ONE entry (the
-loser's arena copy is wasted space, not a duplicate).
+*without* the mutex and the string copy happens *outside* it — the arena
+bump allocator is atomic, and the copy is the expensive part of an insert.
+Only the slot claim stays under the lock, and the claim re-probes so that a
+string inserted concurrently by another thread still resolves to ONE entry
+(the loser's arena copy is wasted space, not a duplicate).
 
 The **scratch tier** (T0) keeps everything under the lock: the epoch boundary
 bulk-frees that arena, so a copy outside the lock could write into an arena
@@ -350,12 +350,54 @@ fat header was two. That is the price of the split table, and phase 3 is
 what removes it: a handle that carries the arena location never touches the
 table at all.)
 
-**Still open (phase 4b):** a full CAS insert, where no thread ever takes the
-mutex. It needs a RESERVED ctrl state plus a probe that waits for a slot
-another thread is publishing — otherwise two threads interning the same
-string concurrently can both miss each other and create a duplicate. The
-landing above keeps the dedup guarantee by construction (the claim is under
-the lock) and buys most of the win.
+**Phase 4b landed and was then removed — it was corrupt.** The CAS insert
+(`RESERVED` ctrl state, no mutex at all on the T1 insert path) was
+committed and passed every test in the suite. It then failed a new
+multi-threaded test at once: 8 threads x 60 k distinct strings, 11 326
+handles resolved to `NULL` and 55 636 to the **wrong string**.
+
+The cause: `_arena_alloc` was called outside the lock with the comment "the
+bump allocator is atomic", and the bump *is* atomic — but the allocator also
+appends chunks, which is not:
+
+```
+thread A: id = a->n_chunks++   (0)
+thread B: id = a->n_chunks++   (still 0 — A's increment is not visible yet)
+thread A: a->chunks[0] = chunk_A
+thread B: a->chunks[0] = chunk_B      <- chunk_A is unreachable
+```
+
+Every handle naming a location in chunk A now resolves through chunk B: the
+offset is out of range (a `NULL`) or lands on a different string. Not a
+leak — silent wrong data, and only at a chunk boundary, which is why the
+single-threaded suite never saw it.
+
+**The design that landed instead** keeps the copy outside the lock (it is
+what makes unique-set insertion scale) and moves everything else inside:
+
+| piece | where | why |
+|---|---|---|
+| string copy + arena range | outside the lock, via `_arena_reserve` (atomic bump, refuses to cross a chunk) | the copy is the expensive part; disjoint ranges mean no two threads wait for each other |
+| chunk append, `cur_chunk`, `chunks[]`, `n_chunks` | under the lock | the P0 above: that is bookkeeping, and it cannot be atomic-bumped |
+| slot claim, counters, table rebuild | under the lock | a rebuild must not retire a table an insert is publishing into |
+
+`_arena_alloc` keeps an `atomic_fetch_add` for the bump even though it holds
+the lock: `_arena_reserve` bumps the same counter without the lock, so a
+plain load + store there would clobber a concurrent reservation.
+
+Measured (same phone, `bench_hybrid mt`, 8 threads, median of 5 interleaved
+runs, unique strings): copy outside the lock **134.9 ns/op** against the
+locked-copy variant's **163.3 ns/op** — **+17%**. The reservation costs a
+single extra atomic on the single-threaded insert path, which is why it is
+worth keeping them.
+
+`test_mt_chunk` is the regression test, and it is in `make test`: 8 threads
+intern 480 k disjoint strings into a pool whose first chunk is deliberately
+small (`hybrid_create(1, n*64, n*64)`), so the boundary is crossed early and
+often; every handle is then resolved and its bytes recomputed from
+`(thread, index)`, so a corrupted entry cannot agree with a corrupted
+expectation. It runs on the plain `-O2` build — ASan serialises timing and
+hides the window.
 
 ### 4.6 Phase 5 — the table against a Swiss table  *(landed)*
 
@@ -510,5 +552,6 @@ single-threaded and multi-threaded sections are read separately)
 | tombstone logic breaks dedup | phase 0 lands first, with its own stress test; phase 2 keeps a scalar reference probe to differential-test against |
 | +25 B/string arena overhead | alignment granularity reduction (§7.3); make it configurable and measure |
 | lock-free insert creates duplicate entries | the phase-4 stress test asserts exactly one entry per string under contention; phase 4 is the only phase that may be descoped |
+| lock-free insert corrupts the arena | **hit, and it is why phase 4b was removed (§4.5)**: the chunk bookkeeping was outside the lock, so two threads crossing a chunk boundary were handed the same chunk id and every handle into the lost chunk resolved into the surviving one. `test_mt_chunk` is in `make test` and fails on any build that takes the arena bump/append outside the lock |
 | SIMD path diverges from the scalar path | differential test: same input, both probes, identical handles |
 | 1 MB length cap breaks a caller | documented in the README; the cap is a compile-time constant that can be raised if the handle gains a bit |

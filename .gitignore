@@ -18,6 +18,7 @@ test_extensive
 test_hybrid
 test_hybrid_security
 test_hybrid_lifecycle
+test_mt_chunk
 bench_compete
 test_speed
 bench_hybrid
