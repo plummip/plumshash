@@ -87,6 +87,61 @@ static void test_forged_rank(void) {
           WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void test_forged_offset(void) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        failed++;
+        printf("  FAIL: forged_offset_fork\n");
+        return;
+    }
+    if (pid == 0) {
+        HybridPool *hp = hybrid_create(2, 64, 64);
+        Pool *p = hp->short_pool;
+        SF_Handle real = hybrid_intern(hp, "offset-victim", 13);
+        uint16_t chunk = _handle_chunk(real);
+        uint8_t index = (uint8_t)(chunk & IR_CHUNK_INDEX);
+        uint32_t cap = p->t1.chunks[index]->cap;
+
+        /* Every field is right — pool, epoch, generation, chunk index —
+         * and only the offset is forged. A handle names a location, so the
+         * offset is bounded by the CHUNK, not by the 20 bits it is stored
+         * in. Past the chunk, and straddling its end, must both resolve to
+         * NULL and must not be evictable (the write path would land there
+         * too). */
+        SF_Handle past = _encode_handle(p->pool_id, p->epoch[1],
+                                        _handle_gen(real), chunk, cap);
+        SF_Handle straddle = _encode_handle(p->pool_id, p->epoch[1],
+                                            _handle_gen(real), chunk, cap - 4u);
+        if (hybrid_str(hp, past, NULL) != NULL) _exit(2);
+        if (hybrid_str(hp, straddle, NULL) != NULL) _exit(3);
+        hybrid_evict(hp, past);
+        hybrid_evict(hp, straddle);
+
+        /* The prefix itself is at a valid location, so overriding it is the
+         * only way to forge the LENGTH the handle resolves to: the cap, not
+         * the prefix, is the bound. */
+        IpPrefix *pfx = (IpPrefix *)(p->t1.chunks[index]->data +
+                                     _handle_offset(real));
+        uint32_t saved = pfx->lo;
+        pfx->lo = (saved & 0xFFF00000u) | 0xFFFFFu;
+        if (hybrid_str(hp, real, NULL) != NULL) _exit(4);
+        pfx->lo = saved;
+        if (hybrid_str(hp, real, NULL) == NULL) _exit(5);
+
+        hybrid_destroy(hp);
+        _exit(0);
+    }
+
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) {
+        failed++;
+        printf("  FAIL: forged_offset_wait\n");
+        return;
+    }
+    CHECK("forged_offset_rejected",
+          WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static void test_tier_mismatch(void) {
     HybridPool *hp = hybrid_create(3, 64, 64);
     SF_Handle stable = hybrid_intern(hp, "stable-tier", 11);
@@ -226,6 +281,7 @@ int main(void) {
     printf("Hybrid intern security regressions\n");
     test_large_length_roundtrip();
     test_forged_rank();
+    test_forged_offset();
     test_tier_mismatch();
     test_free_slot_resolution();
     test_oversized_length_rejected();

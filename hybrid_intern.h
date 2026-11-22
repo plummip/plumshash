@@ -24,9 +24,14 @@
  *   full T0/T1 pair.
  *
  * All string bytes live in IMMUTABLE bump-allocated arenas, so str() is
- * zero-copy: it returns a raw pointer. Reads are lock-free behind a
- * per-pool seqlock; writes are serialized by a pthread mutex. Handles are
- * NaN-boxed {pos | gen | pool | tier}.
+ * zero-copy: it returns a raw pointer. Reads are lock-free; writes are
+ * serialized by a pthread mutex. A read needs no version check because it
+ * never observes a mutating structure: the table is swapped as a whole (an
+ * old one is retired, not freed) and arena chunks are never unmapped until
+ * the pool is destroyed — the epoch boundary resets the T0 bump to its base
+ * instead of freeing the chunks, which is what makes the lock-free read
+ * sound rather than merely fast. Handles are NaN-boxed {pos | gen | pool
+ * | tier}.
  *
  * Use:
  *   #define PLUMSHASH_IMPLEMENTATION
@@ -1247,17 +1252,35 @@ __attribute__((noinline)) static SF_Handle pool_intern_insert(
     return out;
 }
 
+/* A handle names a LOCATION: (chunk, 20-bit offset). Both fields are as
+ * forgeable as the hash, and the offset is bounded only by the width of
+ * the field (1 MB), NOT by the chunk it points into. So every dereference
+ * of a handle-supplied offset checks it against that chunk's cap first:
+ * otherwise a forged handle reads — and `pool_evict` writes — past the end
+ * of the chunk. The caller validates the index; this validates the rest
+ * and returns NULL when the location cannot hold an `IpPrefix`. */
+static inline const uint8_t *_arena_at(const Arena *a, uint8_t index,
+                                       uint32_t off) {
+    if (index >= a->n_chunks) return NULL;
+    const DataChunk *c = a->chunks[index];
+    if (!c || off > c->cap || sizeof(IpPrefix) > c->cap - off) return NULL;
+    return a->chunk_data[index] + off;
+}
+
 static void pool_evict(Pool *p, SF_Handle h) {
     if (!_handle_valid(h) || _handle_pool(h) != p->pool_id) return;
     uint16_t chunk = _handle_chunk(h);
     uint8_t tier = (chunk & IR_CHUNK_TIER) ? TIER_T1 : TIER_T0;
     uint8_t index = (uint8_t)(chunk & IR_CHUNK_INDEX);
     Arena *a = tier == TIER_T1 ? &p->t1 : &p->t0;
-    if (index >= a->n_chunks) return;
     _lock(&p->lock);
     _seq_begin(&p->seq);
-    uint32_t off = _handle_offset(h);
-    IpPrefix *pfx = (IpPrefix *)(a->chunk_data[index] + off);
+    /* Re-read the arena under the lock: `index` was validated against a
+     * chunk list that an epoch boundary may have replaced since. */
+    a = tier == TIER_T1 ? &p->t1 : &p->t0;
+    const uint8_t *loc = _arena_at(a, index, _handle_offset(h));
+    if (!loc) { _seq_end(&p->seq); _unlock(&p->lock); return; }
+    IpPrefix *pfx = (IpPrefix *)loc;
     uint32_t gen = IP_PREFIX_GEN(pfx);
     if (gen == (uint32_t)_handle_gen(h)) {
         /* Invalidate the LOCATION: bump its generation, so every handle
@@ -1291,11 +1314,16 @@ static const char *pool_str(Pool *p, SF_Handle h, uint32_t *len_out) {
      * boundary; the generation catches an evicted location. */
     if (_handle_epoch(h) != p->epoch[tier == TIER_T1 ? 1 : 0]) return NULL;
     const Arena *a = tier == TIER_T1 ? &p->t1 : &p->t0;
-    if (index >= a->n_chunks) return NULL;
-    const uint8_t *base = a->chunk_data[index] + _handle_offset(h);
+    const uint8_t *base = _arena_at(a, index, _handle_offset(h));
+    if (!base) return NULL;
     const IpPrefix *pfx = (const IpPrefix *)base;
     if (IP_PREFIX_GEN(pfx) != (uint32_t)_handle_gen(h)) return NULL;
     uint32_t len = IP_PREFIX_LEN(pfx);
+    /* The length came out of the same forged location, so it is not a
+     * bound — the chunk cap is. Without this a handle whose prefix holds
+     * len = 0xFFFFF hands the caller a 1 MB read. */
+    if (len > a->chunks[index]->cap - _handle_offset(h) - (uint32_t)sizeof(IpPrefix))
+        return NULL;
     if (len_out) *len_out = len;
     return (const char *)(base + sizeof(IpPrefix));
 }
@@ -1325,10 +1353,31 @@ static uint32_t pool_epoch_end(Pool *p) {
         atomic_fetch_add_explicit(&p->n_tombs, 1, memory_order_relaxed);
         cleared++;
     }
-    _arena_free(&p->t0);
-    uint32_t cap = t->max_entries * IP_AVG_STRLEN;
-    if (cap < IP_CHUNK_MIN) cap = IP_CHUNK_MIN;
-    _arena_init(&p->t0, cap);
+    /* Return the T0 arena to its base: reset every chunk's bump to 0 and
+     * sweep from chunk 0 again. The CHUNKS ARE NOT FREED.
+     *
+     * Freeing them here would be a use-after-free for a reader that is
+     * inside a lock-free `pool_str`/probe at this instant: readers take no
+     * lock, and a seqlock cannot help, because the writer's critical
+     * section ends before the reader dereferences the pointer the resolve
+     * returned. Retaining the chunks makes the reclaim an atomic store per
+     * chunk and removes the whole class: the bytes a stale pointer names
+     * are still mapped, and a stale HANDLE is rejected by the epoch field
+     * before any pointer is produced.
+     *
+     * The cost is T0's high-watermark staying resident until destroy, and a
+     * chunk written by a previous epoch being rewritten now — which is fine
+     * for a tier whose contract is "valid only until the next boundary". */
+    for (uint16_t i = 0; i < p->t0.n_chunks; i++)
+        atomic_store_explicit(&p->t0.chunks[i]->bump, 0, memory_order_relaxed);
+    p->t0.cur_chunk = 0;
+    /* The first chunk may still be missing if the pool was created with a
+     * size hint that produced no chunk at all. */
+    if (!p->t0.n_chunks) {
+        uint32_t cap = t->max_entries * IP_AVG_STRLEN;
+        if (cap < IP_CHUNK_MIN) cap = IP_CHUNK_MIN;
+        _arena_init(&p->t0, cap);
+    }
     _seq_end(&p->seq);
     _unlock(&p->lock);
     return cleared;
