@@ -32,7 +32,7 @@ TESTS    := test_sanitize test_quality test_comb16 test_security test_headers \
 BENCHES  := bench_compete test_speed bench_hybrid bench_swiss bench_map
 BINS     := $(TESTS) $(BENCHES)
 
-.PHONY: all test bench clean
+.PHONY: all test bench rudp rudp-test clean
 
 all: $(BINS)
 
@@ -121,7 +121,19 @@ bench_map: bench_map.c plumshash.h plummap.h
 # must be fully distinct (maxgroup=1). The old `grep -vcE` form also counted
 # the three "-- variant --" headers, so it printed 3 on success and could not
 # fail on an empty/errored run.
-test: all
+# The RUDP example: its protocol claims as tests — it really drops packets,
+# really rebuilds them, and dies if the checksum covers its own field.
+rudp-prereq: examples/rudp/rudp.c examples/rudp/test_rudp.c plumshash.h
+
+rudp-test: rudp-prereq
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -I. -fsanitize=address,undefined \
+		-fno-sanitize-recover=all -o examples/rudp/test_rudp examples/rudp/test_rudp.c
+	ASAN_OPTIONS=detect_leaks=0 ./examples/rudp/test_rudp | tail -1
+
+rudp: examples/rudp/rudp.c plumshash.h
+	$(CC) $(CFLAGS) -std=c11 -I. -o examples/rudp/rudp examples/rudp/rudp.c
+
+test: all rudp-test
 	ASAN_OPTIONS=detect_leaks=0 ./test_sanitize | tail -1
 	./test_quality | tail -1
 	@out=$$(./test_comb16); \
@@ -139,6 +151,7 @@ test: all
 	./test_mt_chunk | tail -1
 	ASAN_OPTIONS=detect_leaks=0 ./test_epoch_race | tail -1
 	ASAN_OPTIONS=detect_leaks=0 ./test_map | tail -1
+	ASAN_OPTIONS=detect_leaks=0 ./examples/rudp/test_rudp | tail -1
 
 # Benchmarks. `bench` writes the published min-of-7 tables to bench_results.txt
 # (gitignored) and then raw bandwidth from test_speed. Override the run count
@@ -155,4 +168,4 @@ bench: bench_compete test_speed bench_hybrid bench_swiss
 	./bench_swiss
 
 clean:
-	rm -f $(BINS)
+	rm -f $(BINS) examples/rudp/test_rudp examples/rudp/rudp

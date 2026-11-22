@@ -356,6 +356,35 @@ slower than the Swiss table it is measured against, and its callers usually
 own their map; wrap the calls that are actually shared rather than paying for
 a lock nobody needed.
 
+## examples/rudp — the protocol claims as tests
+
+`examples/rudp/` is a worked consumer of the hash on an unreliable wire: a
+systematic + Reed-Solomon frame, per-packet residual coding, NACK-driven
+recovery, a measured RTO and a congestion window. `make rudp-test` runs it
+under ASan/UBSan and is part of `make test`.
+
+It exists because the version it replaces described a protocol its code did
+not implement, and each of those defects is now a test rather than a
+comment:
+
+| claim in the old file | what the test does |
+|---|---|
+| "checksummed packets" | flips every bit of the covered region (header tail + payload) and requires detection; the old sum covered its own field, so `pkt_intact` rejects 100% of well-formed packets |
+| "100% 2-loss recovery" | drops every pair of data packets, rebuilds them, compares bytes; the queue was two slots short of `k + n` and silently discarded both parity packets |
+| "NACK triggers recovery" | `recover()` had no caller and chained the delta across the whole superframe, which makes a single lost packet unsolvable; now it is per packet and the 2x2 GF solve runs |
+| "retransmit after RTO" | no timer consulted `retransmit_timeout_ms`; now the RTO follows the measured RTT, and the test waits for it |
+| "congestion control" | `in_flight` counted one frame but decremented per ACK, and the window never closed; now it counts frames, halves on loss, and every stat counter is asserted |
+
+Four deliberate mutations of the new file were run against the suite to prove
+it is not vacuous — checksum covering itself, a 64-slot queue, cross-packet
+residual chaining, and an unvalidated `len` — and each one fails the test
+(the last one by faulting, which is the over-read the check prevents).
+
+The integrity check is `plumshash64` truncated to 32 bits by default; a CRC
+gives burst guarantees a hash does not, so `-DRUDP_USE_PLUMSHASH=0` selects
+CRC32. Neither is a MAC — that is written at the top of `rudp.c`, not left
+for the reader to assume.
+
 ## Benchmarks vs the field
 
 Methodology (`bench_compete.c`): two harnesses, order-randomized (size,
