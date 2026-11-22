@@ -44,3 +44,5 @@ smhasher/
 # ── Python ───────────────────────────────────────────────────────────────
 __pycache__/
 test_epoch_race
+test_map
+bench_map

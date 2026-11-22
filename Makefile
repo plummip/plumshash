@@ -28,8 +28,8 @@ BENCHFLAGS := -falign-functions=64 -falign-loops=32
 
 TESTS    := test_sanitize test_quality test_comb16 test_security test_headers \
             smhasher_plums test_edge test_extensive test_hybrid test_hybrid_security \
-            test_hybrid_lifecycle test_mt_chunk test_epoch_race
-BENCHES  := bench_compete test_speed bench_hybrid bench_swiss
+            test_hybrid_lifecycle test_mt_chunk test_epoch_race test_map
+BENCHES  := bench_compete test_speed bench_hybrid bench_swiss bench_map
 BINS     := $(TESTS) $(BENCHES)
 
 .PHONY: all test bench clean
@@ -55,6 +55,11 @@ test_headers: test_headers.c plumshash.h hybrid_intern.h
 
 smhasher_plums: smhasher_plums.c plumshash.h
 	$(CC) $(CFLAGS) -o $@ smhasher_plums.c -lm
+
+# The second table structure: key -> value, same probe as the intern pool.
+test_map: test_map.c plumshash.h plummap.h
+	$(CC) -O1 -g -march=native -Wall -Wextra -pthread \
+		-fsanitize=address,undefined -fno-sanitize-recover=all -o $@ test_map.c
 
 # The epoch boundary against concurrent readers: ASan is the test (the old
 # free-on-boundary reclaim aborts here, the reset-to-base reclaim cannot).
@@ -106,6 +111,9 @@ bench_hybrid: bench_hybrid.c plumshash.h hybrid_intern.h
 bench_swiss: bench_swiss.c plumshash.h hybrid_intern.h
 	$(CC) $(CFLAGS) $(BENCHFLAGS) -pthread -o $@ bench_swiss.c
 
+bench_map: bench_map.c plumshash.h plummap.h
+	$(CC) $(CFLAGS) $(BENCHFLAGS) -o $@ bench_map.c
+
 # ── gates ────────────────────────────────────────────────────────────────
 # Quality gate: ASan/UBSan edge checks + quality suite + combination
 # reproduction + security audit + intern-pool stress. Run after any change.
@@ -130,6 +138,7 @@ test: all
 	ASAN_OPTIONS=detect_leaks=0 ./test_hybrid_lifecycle | tail -1
 	./test_mt_chunk | tail -1
 	ASAN_OPTIONS=detect_leaks=0 ./test_epoch_race | tail -1
+	ASAN_OPTIONS=detect_leaks=0 ./test_map | tail -1
 
 # Benchmarks. `bench` writes the published min-of-7 tables to bench_results.txt
 # (gitignored) and then raw bandwidth from test_speed. Override the run count

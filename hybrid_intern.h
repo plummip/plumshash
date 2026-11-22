@@ -1329,10 +1329,21 @@ static const char *pool_str(Pool *p, SF_Handle h, uint32_t *len_out) {
 }
 
 /* e-mesh epoch boundary: auto-clear the scratch (T0) tier. Every live T0
- * entry's slot is invalidated (gen bumped) and the T0 arena is bulk-freed
- * and reset — no per-entry work, no caller evict. Stale scratch handles
- * resolve to NULL afterward. Returns the number of scratch entries cleared
- * (0 means the caller had no live scratch at the boundary). */
+ * entry's slot is invalidated (gen bumped) and the T0 bump arena returns to
+ * its base in one bulk reset — no per-entry work, no caller evict. Stale
+ * scratch handles resolve to NULL afterward. Returns the number of scratch
+ * entries cleared (0 means the caller had no live scratch at the boundary).
+ *
+ * CONCURRENCY: this is a QUISCENT-POINT operation, and the guarantee is
+ * about memory, not about identity. Racing it cannot fault — T0's chunks
+ * stay mapped, so a reader inside a resolve or holding a pointer reads
+ * whatever now occupies that offset instead of freed memory (which is what
+ * it used to do: `test_epoch_race.c` aborts on the old free-on-boundary
+ * code). But a range reserved by an insert that is still in flight is
+ * handed out again by the reset, so a handle written across the boundary
+ * can resolve to a DIFFERENT string, or to the middle of one. Cross the
+ * boundary where the tier is provably dead — that is what makes the epoch
+ * field meaningful — and the answers are exact. */
 static uint32_t pool_epoch_end(Pool *p) {
     uint32_t cleared = 0;
     _lock(&p->lock);

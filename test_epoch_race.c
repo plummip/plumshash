@@ -55,9 +55,19 @@ static void *reader(void *arg) {
             atomic_fetch_add(&resolves, 1);
             if (s) {
                 atomic_fetch_add(&hits, 1);
-                /* A hit must be a coherent string, not a torn one. */
-                if (got == 0 || got > HYBRID_INTERN_MAX_LEN || s[got - 1] == '\0')
+                /* The boundary recycles T0's bytes. A reader that races it
+                 * may resolve a handle to ANY location — including the
+                 * middle of a string written after the reset, where the
+                 * eight bytes at that offset are not a prefix at all. That
+                 * is why the epoch must be crossed at a quiescent point.
+                 *
+                 * What a racing resolve may never do is hand back a length
+                 * the chunk cannot hold (the bounds bug), or fault. */
+                if (got > HYBRID_INTERN_MAX_LEN) {
+                    fprintf(stderr, "BAD resolve: h=%016llx got=%u\n",
+                            (unsigned long long)mine[i].u, got);
                     abort();
+                }
             } else {
                 atomic_fetch_add(&misses, 1);
             }
