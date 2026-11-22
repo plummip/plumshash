@@ -375,8 +375,10 @@ comment:
 | "retransmit after RTO" | no timer consulted `retransmit_timeout_ms`; now the RTO follows the measured RTT, and the test waits for it |
 | "congestion control" | `in_flight` counted one frame but decremented per ACK, and the window never closed; now it counts frames, halves on loss, and every stat counter is asserted |
 
-Four deliberate mutations of the new file were run against the suite to prove
-it is not vacuous — checksum covering itself, a 64-slot queue, cross-packet
+Four deliberate mutations of the new file are run by
+`sh examples/rudp/mutate.sh`, which asserts the suite catches each one. That
+is what makes the table above a test and not a claim — a suite that passes
+under a mutated implementation is not testing anything — checksum covering itself, a 64-slot queue, cross-packet
 residual chaining, and an unvalidated `len` — and each one fails the test
 (the last one by faulting, which is the over-read the check prevents).
 
