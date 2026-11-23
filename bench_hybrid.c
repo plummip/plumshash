@@ -200,6 +200,54 @@ static double bench_lookup(uint32_t n, char *strings, uint32_t width,
     return best;
 }
 
+/* hybrid_copy against a bare resolve: the difference is what the exact-or-fail
+ * contract costs. Both loops touch the same handles in the same shuffled
+ * order, so the delta is the memcpy plus the four re-checks, not a different
+ * cache behaviour. */
+static void bench_copy(uint32_t n, char *strings, uint32_t width,
+                       HybridPool *hp, char *extra, size_t extra_cap) {
+    SF_Handle *h = malloc(sizeof(SF_Handle) * n);
+    if (!h) return;
+    uint32_t got = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const char *s = strings + (size_t)i * width;
+        SF_Handle hh = hybrid_intern(hp, s, (uint32_t)strlen(s));
+        if (hh.u) h[got++] = hh;
+    }
+    for (uint32_t i = got; i > 1; i--) {
+        uint32_t j = rnd() % i;
+        SF_Handle t = h[i - 1]; h[i - 1] = h[j]; h[j] = t;
+    }
+
+    volatile uint64_t sink = 0;
+    double best_str = 1e30, best_copy = 1e30;
+    char buf[STR_BYTES];
+    for (int r = 0; r < reps; r++) {
+        double t0 = now_sec();
+        for (uint32_t i = 0; i < got; i++) {
+            const char *p = hybrid_str(hp, h[i], NULL);
+            sink += (uint64_t)(uintptr_t)p;
+        }
+        double dt = now_sec() - t0;
+        if (dt < best_str) best_str = dt;
+
+        t0 = now_sec();
+        for (uint32_t i = 0; i < got; i++) {
+            uint32_t len = 0;
+            if (hybrid_copy(hp, h[i], buf, sizeof buf, &len)) sink += buf[0];
+        }
+        dt = now_sec() - t0;
+        if (dt < best_copy) best_copy = dt;
+    }
+
+    snprintf(extra, extra_cap, "hits=%u strings=%u", got, width);
+    report("st", "resolve", best_str, got, extra);
+    report("st", "copy_exact", best_copy, got, extra);
+    report("st", "copy_overhead", best_copy - best_str, got, extra);
+    free(h);
+    (void)sink;
+}
+
 /* long strings: hash + arena copy dominate */
 static void bench_long_string(uint32_t size, uint32_t count) {
     char *buf = malloc(size);
@@ -249,7 +297,7 @@ static void bench_scratch(uint32_t per_epoch, uint32_t epochs) {
     if (!strings) return;
 
     double best_intern = 1e30, best_epoch = 1e30;
-    uint64_t ops = 0, cleared = 0;
+    uint64_t cleared = 0;
     uint32_t slots = 0;
     volatile uint64_t sink = 0;
     for (int r = 0; r < reps; r++) {
@@ -263,7 +311,6 @@ static void bench_scratch(uint32_t per_epoch, uint32_t epochs) {
                                               STR_BYTES - 1).u;
             double dt_intern = now_sec() - t0;
             sink += hsum;   /* keep the work alive */
-            ops += per_epoch;
 
             double t1 = now_sec();
             uint32_t c = hybrid_epoch_end(hp);
@@ -316,6 +363,8 @@ static void run_single_threaded(uint32_t sweep_max) {
         dt = bench_lookup(n, strings, STR_BYTES, hp, &ops, extra, sizeof extra);
         snprintf(full, sizeof full, "n=%u %s", n, extra);
         report("st", "lookup", dt, ops, full);
+
+        bench_copy(n, strings, STR_BYTES, hp, extra, sizeof extra);
 
         free(strings);
     }

@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PLUMSHASH_IMPLEMENTATION
@@ -40,8 +41,8 @@
 #include "hybrid_intern.h"
 
 #define READERS 4
-#define ROUNDS  4000
 #define EPOCHS  400
+#define SPIN_MS 300
 
 static HybridPool *hp;
 static _Atomic int stop;
@@ -60,7 +61,8 @@ static void *reader(void *arg) {
     char buf[96], copy[96];
     SF_Handle *mine = calloc(64, sizeof *mine);
     if (!mine) return NULL;
-    for (unsigned r = 0; r < ROUNDS && !atomic_load(&stop); r++) {
+    for (;;) {
+        if (atomic_load_explicit(&stop, memory_order_relaxed)) break;
         unsigned n = (unsigned)rand_r(&seed) % 64u;
         int len = snprintf(buf, sizeof buf, "scratch-r%u-%u", (unsigned)(uintptr_t)arg, n);
         SF_Handle h = hybrid_intern_scratch(hp, buf, (uint32_t)len);
@@ -151,10 +153,24 @@ int main(void) {
          * the next boundary lands. */
         if ((e & 3u) == 0) usleep(200);
     }
+
+    /* Then boundaries as fast as the machine allows: this is where the copy
+     * contract is actually sampled, since the sleeping phase only puts a
+     * few thousand copies inside a boundary window. */
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    unsigned spin_boundaries = 0;
+    do {
+        hybrid_epoch_end(hp);
+        spin_boundaries++;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+    } while ((t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L < SPIN_MS);
+
     atomic_store(&stop, 1);
     for (int i = 0; i < READERS; i++) pthread_join(th[i], NULL);
 
-    printf("  copies=%llu resolves=%llu hits=%llu misses=%llu\n",
+    printf("  boundaries=%u spin=%u copies=%llu resolves=%llu hits=%llu misses=%llu\n",
+           EPOCHS + spin_boundaries, spin_boundaries,
            (unsigned long long)atomic_load(&copies),
            (unsigned long long)atomic_load(&resolves),
            (unsigned long long)atomic_load(&hits),
