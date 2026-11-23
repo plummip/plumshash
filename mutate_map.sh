@@ -29,7 +29,7 @@ PY
     # sits beside it.
     cp "$TEST" "$OUT/test_map.c"
     if ! gcc -O1 -g -std=c11 -I"$OUT" -o "$OUT/t" "$OUT/test_map.c" 2>"$OUT/cc.log"; then
-        echo "  $name: BUILD FAILED"; cat "$OUT/cc.log"; fails=$((fails + 1)); return
+        echo "  $name: BUILD FAILED"; cat "$OUT/cc.log"; fails=$((fails + 1)); return 0
     fi
     # A crash is a caught mutation as much as a failed assertion is.
     if ASAN_OPTIONS=detect_leaks=0 ./"$OUT/t" >"$OUT/run.log" 2>&1; then
@@ -68,4 +68,4 @@ mutate "insert steps over a tombstone" \
 if [ "$fails" -ne 0 ]; then
     echo "mutate_map: $fails NOT caught"; exit 1
 fi
-echo "mutate_map: all 7 caught (1 deliberate non-mutation: the load threshold)"
+echo "mutate_map: all 7 caught"

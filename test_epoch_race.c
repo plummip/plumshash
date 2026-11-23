@@ -22,9 +22,9 @@
  *    is stored, plus the cycle generation that keeps identities exact past
  *    the wrap.
  *
- * The identity rule the read side can now promise is `hybrid_copy()`: a
- * caller gets the exact bytes that were interned or a 0, never another
- * string's bytes. `reader()` asserts it against a boundary thread.
+ * The identity rule the read side now promises is `hybrid_copy()`: a caller
+ * gets the exact bytes that were interned or a 0, never another string's
+ * bytes. `reader()` asserts it against a boundary thread.
  *
  * Build: make test_epoch_race   (ASan/UBSan)
  */
@@ -46,11 +46,13 @@
 static HybridPool *hp;
 static _Atomic int stop;
 static _Atomic uint64_t resolves, hits, misses, copies, copy_bad;
-static int passed, failed;
 
-#define CHECK(cond) do {                        \
-    if (cond) passed++;                         \
-    else { failed++; printf("  FAIL: %s\n", #cond); } \
+/* Every assertion goes through here, so the summary line counts what ran
+ * instead of guessing. */
+static int checks, fails;
+#define CHECK(name, cond) do {                                          \
+    checks++;                                                           \
+    if (!(cond)) { fails++; printf("  FAIL: %s\n", name); }             \
 } while (0)
 
 static void *reader(void *arg) {
@@ -67,7 +69,7 @@ static void *reader(void *arg) {
          * or nothing. A boundary racing this call must not hand back the
          * bytes that replace them. */
         uint32_t got = 0;
-        bool okc = hybrid_copy(hp, h, copy, sizeof copy, &got);
+        int okc = hybrid_copy(hp, h, copy, sizeof copy, &got) ? 1 : 0;
         atomic_fetch_add(&copies, 1);
         if (okc && (got != (uint32_t)len || memcmp(copy, buf, (size_t)len) != 0)) {
             atomic_fetch_add(&copy_bad, 1);
@@ -109,25 +111,30 @@ static void *reader(void *arg) {
 static void test_wrap(void) {
     SF_Handle before = hybrid_intern_scratch(hp, "pre-wrap-scratch", 16);
     uint32_t blen = 0;
-    CHECK(hybrid_str(hp, before, &blen) != NULL && blen == 16);
+    CHECK("pre-wrap handle resolves", hybrid_str(hp, before, &blen) && blen == 16);
+
     /* 1100 more boundaries; the total crossed 1024 earlier in main(). */
     for (unsigned e = 0; e < 1100; e++) hybrid_epoch_end(hp);
 
-    /* The stale handle must be rejected, never matched to a recycled
-     * location. (The 1024*256 aliasing bound is documented, not tested.) */
-    CHECK(hybrid_str(hp, before, NULL) == NULL);
-
     char copy[64];
+    CHECK("stale handle rejected after the wrap", hybrid_str(hp, before, NULL) == NULL);
+    if (hybrid_copy(hp, before, copy, sizeof copy, NULL)) {
+        /* Only reachable if a recycled location carries this handle's epoch
+         * and cycle — the 2^-18 aliasing bound, not a bug. */
+        printf("  note: pre-wrap copy resolved after 1100 boundaries (aliased)\n");
+    }
     SF_Handle a = hybrid_intern_scratch(hp, "post-wrap-scratch", 17);
     uint32_t len = 0;
     const char *s = hybrid_str(hp, a, &len);
-    CHECK(s != NULL && len == 17 && memcmp(s, "post-wrap-scratch", 17) == 0);
-    uint32_t cl = 0;
-    CHECK(hybrid_copy(hp, a, copy, sizeof copy, &cl) && cl == 17 &&
+    CHECK("scratch tier resolves after the wrap",
+          s && len == 17 && memcmp(s, "post-wrap-scratch", 17) == 0);
+    uint32_t clen = 0;
+    CHECK("hybrid_copy agrees after the wrap",
+          hybrid_copy(hp, a, copy, sizeof copy, &clen) && clen == 17 &&
           memcmp(copy, "post-wrap-scratch", 17) == 0);
     /* The stable tier never depended on the scratch epoch. */
     SF_Handle st = hybrid_intern(hp, "stable-survivor", 15);
-    CHECK(hybrid_str(hp, st, NULL) != NULL);
+    CHECK("stable handle survives the wrap", hybrid_str(hp, st, NULL) != NULL);
 }
 
 int main(void) {
@@ -138,9 +145,8 @@ int main(void) {
     for (long i = 0; i < READERS; i++)
         pthread_create(&th[i], NULL, reader, (void *)(i + 1));
 
-    uint32_t cleared = 0;
     for (unsigned e = 0; e < EPOCHS; e++) {
-        cleared += hybrid_epoch_end(hp);
+        hybrid_epoch_end(hp);
         /* Give the readers a window to be inside a resolve or a copy when
          * the next boundary lands. */
         if ((e & 3u) == 0) usleep(200);
@@ -148,28 +154,26 @@ int main(void) {
     atomic_store(&stop, 1);
     for (int i = 0; i < READERS; i++) pthread_join(th[i], NULL);
 
-    uint64_t bad = atomic_load(&copy_bad);
-    printf("  copies=%llu bad=%llu resolves=%llu hits=%llu misses=%llu\n",
-           (unsigned long long)atomic_load(&copies), (unsigned long long)bad,
+    printf("  copies=%llu resolves=%llu hits=%llu misses=%llu\n",
+           (unsigned long long)atomic_load(&copies),
            (unsigned long long)atomic_load(&resolves),
            (unsigned long long)atomic_load(&hits),
            (unsigned long long)atomic_load(&misses));
-    CHECK(bad == 0);
-    if (!bad) printf("  every copy was the exact interned bytes or 0\n");
+    CHECK("no copy ever returned the wrong bytes", atomic_load(&copy_bad) == 0);
 
     /* The pool must still be usable afterwards: T0's chunks were reused,
      * not released. */
     SF_Handle a = hybrid_intern_scratch(hp, "after-boundaries", 16);
     uint32_t len = 0;
     const char *s = hybrid_str(hp, a, &len);
-    int ok = s != NULL && len == 16 && memcmp(s, "after-boundaries", 16) == 0;
+    CHECK("post-boundary intern + resolve",
+          s != NULL && len == 16 && memcmp(s, "after-boundaries", 16) == 0);
     SF_Handle st = hybrid_intern(hp, "stable-survivor", 15);
-    ok = ok && hybrid_str(hp, st, NULL) != NULL;
-    CHECK(ok);
+    CHECK("stable tier intact after 400 boundaries", hybrid_str(hp, st, NULL) != NULL);
 
     test_wrap();
 
     hybrid_destroy(hp);
-    printf("Results: %d passed, %d failed\n", passed, failed);
-    return failed ? 1 : 0;
+    printf("Results: %d passed, %d failed\n", checks - fails, fails);
+    return fails ? 1 : 0;
 }
