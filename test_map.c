@@ -124,7 +124,7 @@ static void test_tombstones(void) {
      * stepped over. If the map allocated a fresh slot for each one the
      * table would have to grow and the tombstone count would stay put, so
      * both numbers pin the reuse claim. */
-    uint32_t slots_before = pl_map_stats(m).slots;
+    uint32_t slots_before_reinsert = pl_map_stats(m).slots;
     for (int i = 0; i < N; i += 3) {
         int n = snprintf(key, sizeof key, "t-%d", i);
         pl_map_put(m, key, (uint32_t)n, (uint64_t)(i + 100000), NULL);
@@ -135,7 +135,7 @@ static void test_tombstones(void) {
 
     PlMapStats st = pl_map_stats(m);
     CHECK("tombstones_bounded", st.tombstones * 4u < st.slots);
-    CHECK("reinsert_reused_slots", st.slots == slots_before);
+    CHECK("reinsert_reused_slots", st.slots == slots_before_reinsert);
     CHECK("reinsert_tombs_cleared", st.tombstones == 0);
     pl_map_free(m);
 }

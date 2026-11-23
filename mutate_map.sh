@@ -28,7 +28,11 @@ PY
     # file first, so the mutated header is only seen when the test source
     # sits beside it.
     cp "$TEST" "$OUT/test_map.c"
-    if ! gcc -O1 -g -std=c11 -I"$OUT" -o "$OUT/t" "$OUT/test_map.c" 2>"$OUT/cc.log"; then
+    # Same sanitizers as `make test`, so a mutation whose symptom is a heap
+    # error fails the run rather than passing the assertions quietly.
+    if ! gcc -O1 -g -std=c11 -I"$OUT" \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o "$OUT/t" "$OUT/test_map.c" 2>"$OUT/cc.log"; then
         echo "  $name: BUILD FAILED"; cat "$OUT/cc.log"; fails=$((fails + 1)); return 0
     fi
     # A crash is a caught mutation as much as a failed assertion is.

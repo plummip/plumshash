@@ -1304,7 +1304,10 @@ static void pool_evict(Pool *p, SF_Handle h) {
     if (!loc) { _seq_end(&p->seq); _unlock(&p->lock); return; }
     IpPrefix *pfx = (IpPrefix *)loc;
     uint32_t gen = IP_PREFIX_GEN(pfx);
-    if (gen == (uint32_t)_handle_gen(h)) {
+    /* Masked to the prefix's 8-bit field, as pool_str and pool_copy do: the
+     * handle's gen slot is 10 bits wide, and only the low 8 ever name a
+     * live entry. */
+    if (gen == ((uint32_t)_handle_gen(h) & 0xFFu)) {
         /* Invalidate the LOCATION: bump its generation, so every handle
          * pointing at it stops resolving. */
         pfx->lo = (pfx->lo & 0xFFFFFu) | (((gen + 1u) & 0xFFu) << 20);
@@ -1362,7 +1365,11 @@ static const char *pool_str(Pool *p, SF_Handle h, uint32_t *len_out) {
  * Returns true and sets *len_out when the copy is exact. False when the
  * handle is stale, evicted, forged, or the buffer is too small (use
  * hybrid_str's length first if that matters). An empty string succeeds with
- * a length of 0 — which is why this returns a bool rather than the length. */
+ * a length of 0 — which is why this returns a bool rather than the length.
+ *
+ * Cost: one resolve plus one memcpy plus four re-checks (epoch, arena
+ * bounds, generation, length). The re-checks are loads of values the
+ * resolve already had in cache; the memcpy is the whole cost. */
 static bool pool_copy(Pool *p, SF_Handle h, char *dst, uint32_t cap, uint32_t *len_out) {
     if (!dst) return false;
     uint32_t len = 0;
@@ -1370,8 +1377,8 @@ static bool pool_copy(Pool *p, SF_Handle h, char *dst, uint32_t cap, uint32_t *l
     if (!s || len > cap) return false;
     if (len) memcpy(dst, s, len);
 
-    /* Re-validate the location the bytes came from. Cheap: the fields are
-     * already in registers, and it is one compare per tier. */
+    /* Re-validate the location the bytes came from. The fields are already
+     * in registers; this is a compare per field. */
     uint16_t chunk = _handle_chunk(h);
     uint8_t tier = (chunk & IR_CHUNK_TIER) ? TIER_T1 : TIER_T0;
     if (_handle_epoch(h) != (p->epoch[tier == TIER_T1 ? 1 : 0] & 0x3FFu)) return false;
