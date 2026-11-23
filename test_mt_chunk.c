@@ -53,6 +53,77 @@ static int mt_key(char *buf, size_t cap, int tid, int i) {
     return snprintf(buf, cap, "t%03d-str%07d-padpadpadpadpad", tid, i);
 }
 
+/* The reservation helper, without threads. An insert reserves its range
+ * OUTSIDE the pool lock (that is what makes the copy scale), so an insert
+ * that then loses the dedup race inside the lock -- the string was interned
+ * while it waited -- has a range it will never publish. It used to be
+ * abandoned, growing the arena once per lost race. `_arena_unreserve` hands
+ * it back, but only when it is still the chunk's tail: a range that has
+ * another reservation above it must be left alone, or the CAS would cancel
+ * somebody else's bytes. All four cases are checked here. */
+static int unreserve_phase(void) {
+    int fails = 0;
+    HybridPool *hp = hybrid_create(3, 512, 512);
+    if (!hp) { printf("  FAIL: unreserve phase: hybrid_create\n"); return 1; }
+    Pool  *p = hp->long_pool;
+    Arena *a = &p->t1;
+    uint8_t c1 = 0, c2 = 0, c3 = 0, c4 = 0;
+    uint32_t o1 = 0, o2 = 0, o3 = 0, o4 = 0;
+    /* Same length, so all four reservations need the same span. */
+    uint32_t need = _arena_need(5 + (uint32_t)sizeof(IpPrefix));
+
+    if (!_arena_reserve(a, "alpha", 5, &c1, &o1) ||
+        !_arena_reserve(a, "bravo", 5, &c2, &o2)) {
+        printf("  FAIL: unreserve phase: reserve\n");
+        hybrid_destroy(hp);
+        return 1;
+    }
+    if (c1 != c2 || o2 != o1 + need) {
+        printf("  FAIL: unreserve phase: reservations not contiguous\n");
+        fails++;
+    }
+
+    /* 1. The tail is reclaimed. */
+    _arena_unreserve(a, c2, o2, need);
+    if (atomic_load_explicit(&a->chunks[c2]->bump, memory_order_relaxed) != o2) {
+        printf("  FAIL: unreserve did not reclaim the tail\n");
+        fails++;
+    }
+
+    /* 2. The reclaimed range is handed out again, byte for byte. */
+    if (!_arena_reserve(a, "sun", 3, &c3, &o3) || c3 != c2 || o3 != o2) {
+        printf("  FAIL: reclaimed range not reused\n");
+        fails++;
+    } else if (memcmp(a->chunk_data[c3] + o3 + sizeof(IpPrefix), "sun", 3) != 0) {
+        printf("  FAIL: reused range does not hold the new string\n");
+        fails++;
+    }
+
+    /* 3. A range with another reservation above it is NOT reclaimed. */
+    if (!_arena_reserve(a, "delta", 5, &c4, &o4)) {
+        printf("  FAIL: unreserve phase: fourth reserve\n");
+        fails++;
+    }
+    uint32_t bump = atomic_load_explicit(&a->chunks[c4]->bump, memory_order_relaxed);
+    _arena_unreserve(a, c3, o3, need);
+    if (atomic_load_explicit(&a->chunks[c4]->bump, memory_order_relaxed) != bump) {
+        printf("  FAIL: unreserve cancelled a range that was not the tail\n");
+        fails++;
+    }
+
+    /* 4. Unreserving the same tail twice is a no-op the second time. */
+    _arena_unreserve(a, c4, o4, need);
+    _arena_unreserve(a, c4, o4, need);
+    if (atomic_load_explicit(&a->chunks[c4]->bump, memory_order_relaxed) != o4) {
+        printf("  FAIL: double unreserve moved the bump past the range\n");
+        fails++;
+    }
+
+    hybrid_destroy(hp);
+    printf("  unreserve: %s\n", fails ? "FAILED" : "PASSED");
+    return fails;
+}
+
 static void *mt_worker(void *arg) {
     MtWorker *w = (MtWorker *)arg;
     for (int i = 0; i < w->n; i++) {
@@ -72,6 +143,8 @@ int main(int argc, char **argv) {
     printf("test_mt_chunk: %d threads x %d strings x %d rounds\n",
            nthreads, nstr, rounds);
     if (nthreads < 2) { printf("FAIL: needs at least 2 threads\n"); return 1; }
+
+    failed += unreserve_phase();
 
     for (int round = 0; round < rounds; round++) {
         /* A SMALL size hint on purpose: the first chunk is then small, so

@@ -80,6 +80,26 @@
 #define HYBRID_INTERN_VERSION "2.0.0"
 
 /* ----------------------------------------------------------------------
+ * LAYOUT — read this file in five sections
+ * ----------------------------------------------------------------------
+ *   lock + handle encoding      ~200 lines: the bit layout and the spinlock
+ *   immutable bump arena        storage only; no pool knowledge
+ *   ctrl-byte table + slots     the probe, shared by every operation
+ *   pool policy                 intern, evict, resize, epoch boundary
+ *   public API                  hybrid_create .. hybrid_destroy
+ * ----------------------------------------------------------------------
+ * It is one file on purpose. `_pool_scan` is called from insert, lookup,
+ * evict, resize and the epoch boundary, and `_pool_publish_claimed`
+ * assumes all five are under the same lock — splitting by function would
+ * scatter one algorithm across five translation units. The arena is the
+ * only section a reader ever studies alone, and every one of its call
+ * sites is inside a pool function, so extracting it would move 250 lines
+ * out and add an include to every consumer without changing what anyone
+ * has to read. What is worth watching instead is that the arena and the
+ * table stay replaceable in isolation, which is why neither knows about
+ * the other: the arena hands out (chunk, offset), the table stores it.
+
+/* ----------------------------------------------------------------------
  * TUNING
  * ---------------------------------------------------------------------- */
 #ifndef SHORT_MAX_LEN
@@ -179,7 +199,7 @@ static inline uint64_t _handle_tier (SF_Handle h) {
 }
 
 /* ----------------------------------------------------------------------
- * Write lock + seqlock
+ * Write lock
  * ---------------------------------------------------------------------- */
 /* A spinlock, not a pthread mutex.
  *
@@ -208,15 +228,6 @@ static inline void _lock(IpLock *l) {
 }
 static inline void _unlock(IpLock *l) { __atomic_clear(&l->flag, __ATOMIC_RELEASE); }
 
-/* Take the lock if it is free; return 0 if someone else holds it. The
- * insert path uses this to choose between the cheap locked path (one
- * caller, no contention) and the lock-free CAS path (several callers). */
-static inline int _trylock(IpLock *l) {
-    return !__atomic_test_and_set(&l->flag, __ATOMIC_ACQUIRE);
-}
-
-static inline void _seq_begin(_Atomic uint32_t *s) { atomic_fetch_add_explicit(s, 1, memory_order_release); }
-static inline void _seq_end  (_Atomic uint32_t *s) { atomic_fetch_add_explicit(s, 1, memory_order_release); }
 
 static uint64_t _entropy(void) {
     uint64_t s = 0;
@@ -287,12 +298,20 @@ static void _arena_free(Arena *a) {
     a->cur_chunk = 0;
 }
 
+/* Bytes a chunk's bump must hand over for `raw` payload bytes. The one
+ * place that rounding is written: the reserve path, the locked allocator
+ * and the unreserve path all have to agree on it, or a range handed back
+ * would not be the range that was taken. */
+static inline uint32_t _arena_need(uint32_t raw) {
+    uint32_t need = (raw + (IP_ARENA_ALIGN - 1u)) & ~(uint32_t)(IP_ARENA_ALIGN - 1u);
+    return need ? need : IP_ARENA_ALIGN;
+}
+
 static bool _arena_alloc(Arena *a, uint32_t len, uint8_t *cid_out, uint32_t *off_out) {
     if (len > HYBRID_INTERN_MAX_LEN) return false;
-    uint32_t need = (len + (IP_ARENA_ALIGN - 1u)) & ~(uint32_t)(IP_ARENA_ALIGN - 1u);
-    if (!need) need = IP_ARENA_ALIGN;
     uint8_t cid = a->cur_chunk;
     DataChunk *cur = a->chunks[cid];
+    uint32_t need = _arena_need(len);
     /* The bump is an atomic fetch_add even though this function holds the
      * lock: `_arena_reserve` bumps the SAME counter without the lock (the
      * T1 insert copies its string outside it), and a plain load + store
@@ -321,8 +340,6 @@ static bool _arena_alloc(Arena *a, uint32_t len, uint8_t *cid_out, uint32_t *off
         cid = (uint8_t)new_id;
         off = atomic_fetch_add_explicit(&new_chunk->bump, need, memory_order_relaxed);
         if (off > new_chunk->cap || need > new_chunk->cap - off) return false;
-    } else {
-        off = atomic_fetch_add_explicit(&cur->bump, need, memory_order_relaxed);
     }
     *cid_out = cid; *off_out = off;
     return true;
@@ -475,7 +492,6 @@ typedef struct {
                                      * be read cheaply on every insert */
     _Atomic uint32_t  n_collisions; /* near-misses: the tag matched, the
                                      * fingerprint did not */
-    _Atomic uint32_t  seq;
     uint32_t          epoch[2];       /* per tier: [0] = T0, [1] = T1 */
     /* The table can grow: no handle points into it (a handle names an
      * arena location), so the entries can be re-placed anywhere. The old
@@ -514,8 +530,7 @@ static bool _arena_reserve(Arena *a, const char *s, uint32_t len,
     /* The prefix rides along with the string, so the reservation is
      * `len + sizeof(IpPrefix)`, rounded up to the arena alignment. */
     uint32_t raw  = len + (uint32_t)sizeof(IpPrefix);
-    uint32_t need = (raw + (IP_ARENA_ALIGN - 1u)) & ~(uint32_t)(IP_ARENA_ALIGN - 1u);
-    if (!need) need = IP_ARENA_ALIGN;
+    uint32_t need = _arena_need(raw);
     if (raw > HYBRID_INTERN_MAX_LEN) return false;
     uint8_t cid = a->cur_chunk;          /* a stale value is still a valid chunk */
     DataChunk *cur = a->chunks[cid];     /* NULL past the chunk count */
@@ -538,7 +553,23 @@ static bool _arena_reserve(Arena *a, const char *s, uint32_t len,
     return true;
 }
 
-/* Where a slot's string lives: the arena prefix, then the bytes. */
+/* Hand a reservation back when the insert is abandoned before publishing
+ * it (the string turned out to be interned already, or the slot was taken).
+ *
+ * Only the TAIL of a chunk is reclaimable, and that is checked with a
+ * compare-exchange rather than a store: a thread that reserved after us
+ * must never have its range cancelled underneath it. When the exchange
+ * fails the range stays wasted — bounded by `need` bytes per lost race,
+ * and never more than one per abandoned insert. */
+static void _arena_unreserve(Arena *a, uint8_t cid, uint32_t off, uint32_t need) {
+    DataChunk *c = a->chunks[cid];
+    if (!c) return;
+    uint32_t expect = off + need;
+    if (atomic_load_explicit(&c->bump, memory_order_relaxed) != expect) return;
+    atomic_compare_exchange_strong_explicit(&c->bump, &expect, off,
+                                            memory_order_relaxed,
+                                            memory_order_relaxed);
+}
 static inline const uint8_t *_slot_base(const Pool *p, uint64_t sl) {
     const Arena *a = IP_SLOT_TIER(sl) == TIER_T1 ? &p->t1 : &p->t0;
     return a->chunk_data[IP_SLOT_CHUNK(sl)] + IP_SLOT_OFFSET(sl);
@@ -1037,7 +1068,7 @@ static inline int _pool_claim(const IpTable *t, uint32_t slot, int *was_deleted)
  * the identity: it rolls once per 1024 boundaries, so a handle stays exact
  * for 1024 * 256 boundaries. It is stored in the prefix's 8-bit gen field,
  * which `pool_evict` already bumps to invalidate one entry. */
-static inline uint16_t _pool_gen(const Pool *p, uint8_t tier) {
+static inline uint8_t _pool_gen(const Pool *p, uint8_t tier) {
     return (uint16_t)((p->epoch[tier == TIER_T1 ? 1 : 0] >> 10) & 0xFFu);
 }
 
@@ -1080,7 +1111,6 @@ static SF_Handle pool_intern_locked_held(Pool *p, const char *s, uint32_t len,
     Arena *a = tier == TIER_T1 ? &p->t1 : &p->t0;
 
     const IpTable *t = atomic_load_explicit(&p->table, memory_order_relaxed);
-    _seq_begin(&p->seq);
     SF_Handle out = SF_NULL;
     IpScan sc = _pool_scan(p, t, h, len, s, tier, 1);
     if (sc.slot != UINT32_MAX) {
@@ -1110,7 +1140,6 @@ static SF_Handle pool_intern_locked_held(Pool *p, const char *s, uint32_t len,
             }
         }
     }
-    _seq_end(&p->seq);
     return out;
 }
 
@@ -1205,6 +1234,7 @@ __attribute__((noinline)) static SF_Handle pool_intern_insert(
     uint8_t cid = 0;
     uint32_t off = 0;
     int reserved = _arena_reserve(a, s, len, &cid, &off) ? 1 : 0;
+    uint32_t need = _arena_need(len + (uint32_t)sizeof(IpPrefix));
 
     _lock(&p->lock);
     SF_Handle out = SF_NULL;
@@ -1236,10 +1266,17 @@ __attribute__((noinline)) static SF_Handle pool_intern_insert(
         uint16_t chunk = (uint16_t)(IR_CHUNK_TIER | (IP_SLOT_CHUNK(sl) & IR_CHUNK_INDEX));
         out = _encode_handle(p->pool_id, p->epoch[1], IP_PREFIX_GEN(pfx),
                               chunk, IP_SLOT_OFFSET(sl));
+        /* The reservation is not needed: hand it back while it is still the
+         * chunk's tail, so a lost dedup race does not grow the arena. */
+        if (reserved) _arena_unreserve(a, cid, off, need);
         _unlock(&p->lock);
         return out;
     }
-    if (sc.insert == UINT32_MAX) { _unlock(&p->lock); return SF_NULL; }
+    if (sc.insert == UINT32_MAX) {
+        if (reserved) _arena_unreserve(a, cid, off, need);
+        _unlock(&p->lock);
+        return SF_NULL;
+    }
 
     /* The reservation above usually stands. It does not when the current
      * chunk filled up under it (the reservation refuses to cross a chunk
@@ -1285,7 +1322,9 @@ static inline const uint8_t *_arena_at(const Arena *a, uint8_t index,
                                        uint32_t off) {
     if (index >= a->n_chunks) return NULL;
     const DataChunk *c = a->chunks[index];
-    if (!c || off > c->cap || sizeof(IpPrefix) > c->cap - off) return NULL;
+    /* One bound covers both halves: an offset past cap - 8 cannot hold a
+     * prefix, and every chunk is at least a prefix wide. */
+    if (!c || off > c->cap - (uint32_t)sizeof(IpPrefix)) return NULL;
     return a->chunk_data[index] + off;
 }
 
@@ -1296,12 +1335,11 @@ static void pool_evict(Pool *p, SF_Handle h) {
     uint8_t index = (uint8_t)(chunk & IR_CHUNK_INDEX);
     Arena *a = tier == TIER_T1 ? &p->t1 : &p->t0;
     _lock(&p->lock);
-    _seq_begin(&p->seq);
     /* Re-read the arena under the lock: `index` was validated against a
      * chunk list that an epoch boundary may have replaced since. */
     a = tier == TIER_T1 ? &p->t1 : &p->t0;
     const uint8_t *loc = _arena_at(a, index, _handle_offset(h));
-    if (!loc) { _seq_end(&p->seq); _unlock(&p->lock); return; }
+    if (!loc) { _unlock(&p->lock); return; }
     IpPrefix *pfx = (IpPrefix *)loc;
     uint32_t gen = IP_PREFIX_GEN(pfx);
     /* Masked to the prefix's 8-bit field, as pool_str and pool_copy do: the
@@ -1326,7 +1364,6 @@ static void pool_evict(Pool *p, SF_Handle h) {
             }
         }
     }
-    _seq_end(&p->seq);
     _unlock(&p->lock);
 }
 
@@ -1425,7 +1462,6 @@ static bool pool_copy(Pool *p, SF_Handle h, char *dst, uint32_t cap, uint32_t *l
 static uint32_t pool_epoch_end(Pool *p) {
     uint32_t cleared = 0;
     _lock(&p->lock);
-    _seq_begin(&p->seq);
     /* Bump the scratch epoch FIRST: every live scratch handle becomes
      * stale in one step, before the arena it points into is released. The
      * counter is monotonic; the handle carries its 10 low bits and the
@@ -1469,7 +1505,6 @@ static uint32_t pool_epoch_end(Pool *p) {
         if (cap < IP_CHUNK_MIN) cap = IP_CHUNK_MIN;
         _arena_init(&p->t0, cap);
     }
-    _seq_end(&p->seq);
     _unlock(&p->lock);
     return cleared;
 }
