@@ -178,6 +178,14 @@ opaque: do not read it as a float (it is not NaN-boxed any more).
   live one — a documented bound rather than a silent reset, which is what a
   12-bit counter compared against a 10-bit field used to give after 1024
   boundaries (every newly minted scratch handle failed its own check).
+- An insert reserves its arena range **outside** the pool lock — that is what
+  lets the string copy scale — and hands the range back with a
+  compare-exchange when the string turns out to have been interned while it
+  waited for the lock. The reclaim only ever cancels the chunk's *tail*, so a
+  reservation with another one above it is left alone: the worst case is one
+  wasted range per lost race, not one per attempt (`unreserve_phase` in
+  `test_mt_chunk` pins all four cases: tail reclaimed, tail reused, non-tail
+  left alone, double unreserve a no-op).
 - Deleting a slot leaves a **tombstone**: the probe chain runs past it, so a
   string sitting further down the same chain is still found after a
   neighbouring entry is evicted or cleared at an epoch boundary (a plain
@@ -299,6 +307,14 @@ one pool (the pool mutex's cost). A mutex change barely shows up in a
 single-threaded run, and cache-locality work is invisible in a contended one.
 `./bench_hybrid st` and `./bench_hybrid mt` run one section at a time; each
 case prints one machine-readable `bench section=… case=… ns=… ops_s=…` line.
+
+The exact-or-fail copy is measured there too, since a contract nobody prices
+becomes a hidden budget: `hybrid_copy` costs **6.9-7.1 ns** for a 31-byte
+string against 4.9-5.1 ns for the bare `hybrid_str` resolve at 100k entries
+on the pinned silver core, i.e. the four re-checks plus the `memcpy` are
+about **2 ns** on a short string. The `resolve`, `copy_exact` and
+`copy_overhead` rows carry the same handles in the same shuffled order, so
+the delta is the contract, not a different cache behaviour.
 
 ## plummap.h — the key → value table
 
@@ -527,7 +543,11 @@ the pinning caveat above).
 
 ## Testing
 
-`make test` builds everything and runs the quality gate (13 binaries):
+`make test` builds everything and runs the quality gate (13 binaries). The
+same two targets run in CI (`.github/workflows/gate.yml`, `make test` then
+`make mutate-map`) on push and pull request — on x86-64 runners, which is
+also the only place the AVX2/SSE2 probe paths are exercised, since the
+developer machine is aarch64/NEON:
 
 | Gate | What it checks |
 |------|----------------|
@@ -541,7 +561,7 @@ the pinning caveat above).
 | `test_hybrid_security` (ASan/UBSan) | forged handle OFFSETS past the chunk cap (read and evict), a forged prefix length at a valid location, malformed/out-of-range/tier-mismatched/free-slot handles, 65,536-byte length roundtrip/dedup, oversized-length rejection, invalid pool ids, AVX2 tail bounds |
 | `test_hybrid_lifecycle` (ASan/UBSan) | delete semantics: evict/intern churn does not exhaust the table, dedup survives an eviction, deleted slots are reused, scratch tier survives epoch churn, stale handles resolve `NULL` |
 | `test_mt_chunk` (plain build, no ASan) | 8 threads x 480k disjoint strings across an arena chunk boundary under contention; every handle resolved and its bytes recomputed. Fails on any build that takes the arena chunk bookkeeping outside the pool lock |
-| `test_epoch_race` (ASan/UBSan) | 4 readers inside `hybrid_str`/`hybrid_copy`/`intern_scratch` against 400 epoch boundaries, then 1100 more to cross the 10-bit epoch wrap: the boundary must not free memory a reader can still name, every copy must be the exact bytes or 0, and the scratch tier must still resolve after the wrap. Fails on the old free-on-boundary reclaim (heap-use-after-free) and on an unmasked epoch compare |
+| `test_epoch_race` (ASan/UBSan) | 4 readers inside `hybrid_str`/`hybrid_copy`/`intern_scratch` against 400 epoch boundaries (paused every fourth, so readers sit inside a resolve when the next lands) and then 300 ms of back-to-back boundaries — ~34k boundaries and ~110k copies on this device, which also carries the epoch past the 10-bit wrap many times over; then 1100 more boundaries and a deterministic wrap check: the boundary must not free memory a reader can still name, every copy must be the exact bytes or 0, and the scratch tier must still resolve after the wrap. Fails on the old free-on-boundary reclaim (heap-use-after-free) and on an unmasked epoch compare. The summary line counts the checks that ran (`Results: 8 passed, 0 failed`) instead of printing a constant |
 | `test_map` (ASan/UBSan) | `plummap.h` against a plain-array model: update across a grow without re-copying the key, tombstone reuse (proved by the slot count and the tombstone count after reinserting), delete keeping neighbours resolvable, iteration exactly once per live entry, 200k random ops, the 20-bit key limit |
 
 `test_map` also has its own mutation gate — `make mutate-map` (or
