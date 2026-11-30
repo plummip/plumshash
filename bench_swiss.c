@@ -229,6 +229,8 @@ __attribute__((noinline)) static void pool_run(uint32_t n, char *strings,
         acc += hybrid_intern(hp, strings + (size_t)i * 32, 31).u;
     dt = now_sec() - t0;
     if (dt < *best_hit) *best_hit = dt;
+    /* keep the loop alive: the handles are the point, the sum is not */
+    if (acc == 0x123456789ULL) printf("x");
 
     /* the by-handle read path: the handle names the arena location, so
      * the table is never touched */

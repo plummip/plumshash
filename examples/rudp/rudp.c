@@ -416,7 +416,7 @@ static bool conn_accept(const Conn *c, const Packet *p) {
     return pkt_intact(p);
 }
 
-static void conn_stats(const Conn *c) {
+__attribute__((unused)) static void conn_stats(const Conn *c) {
     printf("[stats] sent=%u retx=%u acks=%u nacks=%u recovered=%u\n",
            c->pkt_sent, c->pkt_rtx, c->acks, c->nacks, c->recovered);
 }

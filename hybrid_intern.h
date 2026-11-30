@@ -98,6 +98,7 @@
  * has to read. What is worth watching instead is that the arena and the
  * table stay replaceable in isolation, which is why neither knows about
  * the other: the arena hands out (chunk, offset), the table stores it.
+ */
 
 /* ----------------------------------------------------------------------
  * TUNING
@@ -608,13 +609,13 @@ static inline bool _bytes_equal(const uint8_t *ed, const char *s, uint32_t len) 
         for (; i + 32 <= len; i += 32) {
             __m256i a = _mm256_loadu_si256((const __m256i *)(ed + i));
             __m256i b = _mm256_loadu_si256((const __m256i *)(s + i));
-            if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) != 0xFFFFFFFF) return false;
+            if ((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) != 0xFFFFFFFFu) return false;
         }
         if (i < len) {
             uint32_t j = len - 32;
             __m256i a = _mm256_loadu_si256((const __m256i *)(ed + j));
             __m256i b = _mm256_loadu_si256((const __m256i *)(s + j));
-            if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) != 0xFFFFFFFF) return false;
+            if ((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) != 0xFFFFFFFFu) return false;
         }
         return true;
     }
@@ -1571,12 +1572,12 @@ static SF_Handle hybrid_intern(HybridPool *hp, const char *s, uint32_t len) {   
     return pool_intern(p, s, len, TIER_T1);
 }
 
-static SF_Handle hybrid_intern_scratch(HybridPool *hp, const char *s, uint32_t len) {/* T0 transient */
+__attribute__((unused)) static SF_Handle hybrid_intern_scratch(HybridPool *hp, const char *s, uint32_t len) {/* T0 transient */
     Pool *p = (len <= SHORT_MAX_LEN) ? hp->short_pool : hp->long_pool;
     return pool_intern(p, s, len, TIER_T0);
 }
 
-static void hybrid_evict(HybridPool *hp, SF_Handle h) {
+__attribute__((unused)) static void hybrid_evict(HybridPool *hp, SF_Handle h) {
     if (!_handle_valid(h)) return;
     pool_evict(_tier_pool(hp, h), h);
 }
@@ -1589,14 +1590,14 @@ static const char *hybrid_str(HybridPool *hp, SF_Handle h, uint32_t *len_out) {
 /* Exact bytes or 0: the resolve that survives a racing epoch boundary or
  * evict (see pool_copy). Use this when the answer has to be right, and
  * hybrid_str when the pointer is used immediately. */
-static bool hybrid_copy(HybridPool *hp, SF_Handle h, char *dst, uint32_t cap,
+__attribute__((unused)) static bool hybrid_copy(HybridPool *hp, SF_Handle h, char *dst, uint32_t cap,
                          uint32_t *len_out) {
     if (!_handle_valid(h)) return false;
     return pool_copy(_tier_pool(hp, h), h, dst, cap, len_out);
 }
 
 /* auto-clear both pools' scratch tiers; returns the total cleared */
-static uint32_t hybrid_epoch_end(HybridPool *hp) {
+__attribute__((unused)) static uint32_t hybrid_epoch_end(HybridPool *hp) {
     return pool_epoch_end(hp->short_pool) + pool_epoch_end(hp->long_pool);
 }
 
@@ -1628,7 +1629,7 @@ static HybridStats hybrid_stats(HybridPool *hp) {
     return s;
 }
 
-static void hybrid_print_stats(HybridPool *hp) {
+__attribute__((unused)) static void hybrid_print_stats(HybridPool *hp) {
     HybridStats s = hybrid_stats(hp);
     fprintf(stderr,
         "[HybridPool id=%u]\n"
