@@ -86,6 +86,13 @@ distribution not at all. Length parity is worse than free: in ASCII text,
 length parity **is** last-byte parity, so it is correlated with content rather
 than an independent bit.
 
+> Update (PlumsHash v1.4.0): the `>384B` path no longer exists — the linear
+> rotr23 path was removed, so `ph_final_plums` is gone and lengths above 112B
+> are finalised by the mum path (length folded into the final multiply). The
+> conclusion above still holds: the output remains uniformly mixed in all 64
+> bits, and the intern pool's slot index stays a pure function of
+> `(bytes, length)`.
+
 The length-derived shift is therefore retained only as a compile-time
 experiment switch, default **off**, and is documented as distribution-neutral.
 

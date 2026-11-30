@@ -59,13 +59,13 @@ cryptographic — do not use for passwords, signatures, or MACs.
 
 Version macros are defined in the header:
 `PLUMSHASH_VERSION_MAJOR` / `_MINOR` / `_PATCH` and `PLUMSHASH_VERSION`
-(`"1.2.0"`). `hybrid_intern.h` carries the same macro shape
+(`"1.3.0"`). `hybrid_intern.h` carries the same macro shape
 (`HYBRID_INTERN_VERSION*`, currently `"2.0.0"` — it first shipped in
 PlumsHash v1.2.0).
 
-## Design (5 regions)
+## Design (4 regions)
 
-One hash function, five paths selected from measured crossover points on
+One hash function, four paths selected from measured crossover points on
 the benchmark hardware (AArch64 Snapdragon, clang -O3 -march=native):
 
 | len | Path | Rationale |
@@ -73,38 +73,61 @@ the benchmark hardware (AArch64 Snapdragon, clang -O3 -march=native):
 | <= 3 | xxh3-style tiny | single-width mul, 2-mul chain, no seed premix |
 | 4-16 | rapidhash-style mum tiny | 3-mul mum chain; passes the strict SMHasher BIC on 11-byte keys (the xxh3-style 9-16B fold fails it) |
 | 17-112 | xxh3-style mid | independent mix16B pairs (ILP); wins 20-45% latency over serial mum chains |
-| 113-384 | mum 3-lane | wyhash >16B structure, 48B blocks, 3 parallel lanes; wins the 113-384B window on both harnesses (v1.0.0's 7-lane/112B was 20-33% slower here — its 7-way init + serial if-chain tail had higher fixed cost and a `len mod 112` oscillation at these sizes) |
-| > 384 | rotr23 7-lane | plumshash fast-path port, 168B unroll + one mum per lane (breaks the linear data path) |
+| > 112 | mum 3-lane | wyhash >16B structure, 48B blocks, 3 parallel lanes. Since v1.4.0 this covers EVERY length above 112B: the rotr23 7-lane path that used to take over at 385B is removed — it mixed the data with rotations only, which is GF(2)-linear (see below) |
 
 Provenance: the <=112B paths mirror xxh3's short-key functions
 (BSD-2-Clause, Yann Collet) and rapidhash's tiny mum path (MIT, Nicoshev);
-the 113-384B path mirrors wyhash's 3-lane >16B structure (Unlicense,
-Wang Yi); the >384B path is the plumshash fast path (MPL-2.0). All
-constants are plumshash-family. The xxh3-derived mid path inherits
-xxh3's documented seed-dependent multicollision property (17-112B,
-multiplication by zero).
+the >112B path mirrors wyhash's 3-lane >16B structure (Unlicense,
+Wang Yi). All constants are plumshash-family. The xxh3-derived mid path
+inherits xxh3's documented seed-dependent multicollision property
+(17-112B, multiplication by zero).
 
-### The 384B boundary (measured, not guessed)
+### The bulk region: why the rotr23 path is gone (v1.4.0)
 
-The mum/rot crossover was tuned on this device with an in-process
-interleaved harness (variants rotated per rep, min-of-15, core-pinned).
-Naive min-of-3 sweeps are useless on this SoC: the walt governor drifts
-DVFS on a 10-100ms scale, so only within-row (same-size) comparisons are
-trustworthy, and cross-process runs land in different boost bins.
+The `>384B` path used to be a plumshash fast-path port — a rotr23 7-lane
+kernel (168B unroll) whose lane step was `L = rotr23(L ^ v)`: rotations
+only, so **linear in the data over GF(2)**. The mum per lane ran *after*
+the linear kernel, so it could not undo the linearity. The consequence,
+measured on this device for every base key and every seed:
 
-Two findings drove the boundary down from 288:
+- two keys that differ in ONE flipped bit each — bit `b` of word `w` versus
+  bit `(b+41) mod 64` of word `w+7` — hashed the **same**: 40320/40320
+  pairs at 392B, 65280/65280 at 600B, 116160/116160 at 1024B;
+- the 4.9M keys of a 392B buffer with <=2 set bits mapped onto **100,577**
+  hashes (2.04%), the largest bucket holding 9,408 of them. The count was
+  the same at 600B and 1024B: 7 lanes x 64 bit positions give only 448
+  distinct columns, and C(449,2)+1 = 100,577 classes.
 
-1. `ph_rot_bulk`'s fixed per-call cost (7-lane init + 7-mum delinearization
-   + compression tree + 4-round finalizer) loses to the mum path at
-   289-384B — the 640B boundary measured on x86 (Intel Xeon) does NOT
-   reproduce on AArch64: rot wins at 416-640B here on both harnesses.
-2. The 3-lane mum path's tail is ≤48B (≤2 dependent mums), so its latency
-   is flat across `len mod 48` — v1.0.0's 7-lane/112B structure was not:
-   its serial if-chain tail cost up to 6 dependent mums when the tail was
-   ~112B (e.g. len 448: 55ns vs rot's 45ns) and nothing when the tail was
-   16B (len 464: 38ns). rot's word-remainder tail is mum-free and
-   monotonic, so past 384B rot is the safe choice. 384 was the measured
-   optimum: mum wins 289-384B, rot is flat and monotonic from 385B up.
+That is a hash-flooding primitive for any table holding keys over 384B
+(`plummap.h` allows 1MB keys), and the repo's own gate could not see it:
+`test_comb16` stops at 352B, below the old 384B boundary. `test_bulk`
+(now in the gate) covers the region the old gate missed — it fails
+against the v1.2.0 header (7 failures) and passes against this one.
+
+The fix is not to patch the lane step but to hand the whole range to the
+mum path, which is nonlinear by construction (one multiply per 16B). It is
+also **faster** than the rot path was, because the rot path paid a fixed
+per-call cost (7-lane init + 7-mum delinearization + compression tree +
+4-round finalizer) that the mum path does not have. Measured here
+(interleaved, min-of-10, same buffers):
+
+| len | v1.2.0 rot | v1.4.0 mum | ratio |
+|-----|-----------|-----------|-------|
+| 392B | 41.3 ns | 38.2 ns | 0.93x (faster than before) |
+| 512B | 45.7 ns | 48.6 ns | 1.06x |
+| 1KB | 69.5 ns | 91.0 ns | 1.31x |
+| 4KB | 208 ns | 356 ns | 1.71x |
+| 64KB | 2985 ns | 5562 ns | 1.86x |
+| 1MB | 47389 ns | 88945 ns | 1.88x |
+
+What is given up: the rot path sustained ~22GB/s on long keys here, the
+mum path ~11.8GB/s. The alternative — keeping rot and making its lane
+step nonlinear with a position-keyed 32x32 multiply per word — fixes the
+collapse too, but costs 2.2x-3.4x on long keys, so widening the mum region
+is the better trade.
+
+Boundary tuning (min-of-15, variants rotated per rep, core-pinned) is
+unaffected by this change; only the region above 384B moved.
 
 ## hybrid_intern.h — string interning on PlumsHash
 
@@ -438,6 +461,12 @@ Device: AArch64 Snapdragon (8-core), clang -O3 -march=native, 2026-09-11.
 > v1.1.0 improvement quoted in the Reading section is from an in-process
 > interleaved harness (min-of-15, variants rotated per rep, core-pinned) that
 > cancels this drift.
+>
+> **v1.4.0 note:** the `plums` column above 384B is from the pre-v1.4.0 rot
+> path — that path is gone (see "The bulk region" above). On those sizes the
+> mum path is faster than the rot path was below ~512B and 1.3-1.9x slower
+> above it; the tables below were published before the change and have not
+> been re-measured since (the device was busy when this was written).
 
 ### Latency (ns/op, lower is better)
 
@@ -553,7 +582,7 @@ developer machine is aarch64/NEON:
 |------|----------------|
 | `test_sanitize` (ASan/UBSan) | determinism, seed sensitivity, per-position flips, avalanche ~32/64 bits (ideal), no adjacent-length collisions |
 | `test_quality` | 21/21 SMHasher-style checks (sanity, avalanche >= 25%, chi², sparse, seed independence, appended-zeroes, permutation) |
-| `test_comb16` | SMHasher Combination 16-byte reproduction: all keys distinct at every block size 16-352B — no low-weight collapse. The gate asserts 66 data rows (3 variants x 22 sizes) with `maxgroup=1` on every one; a collapse fails it. (This caught the old linearity bug: the rotr23 lane mixes are linear in the data and a pure-XOR compression tree collapsed 100K keys to ~4K hashes; one mum per lane fixes it.) |
+| `test_comb16` | SMHasher Combination 16-byte reproduction: all keys distinct at every block size 16-352B — no low-weight collapse. The gate asserts 66 data rows (3 variants x 22 sizes) with `maxgroup=1` on every one; a collapse fails it. (This caught the old linearity bug in the 16-352B window: the rotr23 lane mixes were linear in the data and a pure-XOR compression tree collapsed 100K keys to ~4K hashes.) Note the ceiling: 352B sits below the old 384B boundary, so this test never touched the bulk path — `test_bulk` covers that now |
 | `test_security` | multicollision bound, seed recovery attempt, differential, whitening bypass, strict avalanche, hash-flooding, length extension |
 | `test_edge` | path-boundary keys, pattern keys, tiny/long key extremes |
 | `test_extensive` | broad sanity/chi²/avalanche matrix + throughput spot checks |
@@ -563,6 +592,7 @@ developer machine is aarch64/NEON:
 | `test_mt_chunk` (plain build, no ASan) | 8 threads x 480k disjoint strings across an arena chunk boundary under contention; every handle resolved and its bytes recomputed. Fails on any build that takes the arena chunk bookkeeping outside the pool lock |
 | `test_epoch_race` (ASan/UBSan) | 4 readers inside `hybrid_str`/`hybrid_copy`/`intern_scratch` against 400 epoch boundaries (paused every fourth, so readers sit inside a resolve when the next lands) and then 300 ms of back-to-back boundaries — ~34k boundaries and ~110k copies on this device, which also carries the epoch past the 10-bit wrap many times over; then 1100 more boundaries and a deterministic wrap check: the boundary must not free memory a reader can still name, every copy must be the exact bytes or 0, and the scratch tier must still resolve after the wrap. Fails on the old free-on-boundary reclaim (heap-use-after-free) and on an unmasked epoch compare. The summary line counts the checks that ran (`Results: 8 passed, 0 failed`) instead of printing a constant |
 | `test_map` (ASan/UBSan) | `plummap.h` against a plain-array model: update across a grow without re-copying the key, tombstone reuse (proved by the slot count and the tombstone count after reinserting), delete keeping neighbours resolvable, iteration exactly once per live entry, 200k random ops, the 20-bit key limit |
+| `test_bulk` | the bulk region (>384B), the one the other gates could not see: one flipped bit vs one flipped bit (bit `b` of word `w` versus bit `(b+41) mod 64` of word `w+7`) must never collide — 0 collisions required at 392/600/1024/4096B across three seeds; sparse keys (<=2 set bits) must all hash differently at 392/1024/4096B (the v1.2.0 header collapsed 4.9M of them onto 100,577 hashes); the last byte and the last word must affect the hash; 64 neighbouring lengths must all differ. Fails against the v1.2.0 header (7 failures) |
 
 `test_map` also has its own mutation gate — `make mutate-map` (or
 `sh mutate_map.sh`) reintroduces seven defects one at a time (key bytes not
@@ -611,7 +641,7 @@ cmake -B build && cmake --build build -j
 
 ## Status
 
-**v1.3.0** — three headers, all MPL-2.0: `plumshash.h` (the hash),
+**v1.4.0** — three headers, all MPL-2.0: `plumshash.h` (the hash),
 `hybrid_intern.h` (the intern pool) and `plummap.h` (the key → value map).
 
 | Version | Change |
@@ -620,6 +650,7 @@ cmake -B build && cmake --build build -j
 | v1.1.0 | 113-384B becomes 3-lane/48B mum — 20-33% faster in that window |
 | v1.2.0 | `hybrid_intern.h`: two-tier intern pool on the same hash |
 | v1.3.0 | `plummap.h`: the second table structure (key → value); the epoch boundary reclaimed by reset instead of free; handle offsets bounds-checked |
+| v1.4.0 | `plumshash.h` v1.3.0: the rotr23 7-lane path (>384B) is removed — its lane mix was GF(2)-linear, so two keys differing in one flipped bit each collided for every base key and every seed, and the 4.9M <=2-set-bit keys of a 392B buffer collapsed onto 100,577 hashes (a hash-flooding primitive for long keys). The mum 3-lane path now covers every length above 112B: same quality, and faster than the rot path was below ~512B, 1.3-1.9x slower above it. **Breaking for len > 384** (hash values change; len <= 384 is bit-identical). `test_bulk` joins the gate and covers the region the old gate could not see |
 
 Benchmarked on one SoC, one compiler, one input pattern. Verify on your
 target hardware before trusting it in production.

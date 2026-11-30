@@ -27,6 +27,7 @@ bench_map
 bench_plums
 test_epoch_race
 test_map
+test_bulk
 
 # ── Tooling ──────────────────────────────────────────────────────────────
 compile_commands.json

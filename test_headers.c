@@ -31,8 +31,8 @@ int main(void) {
     printf("  hash(\"hello, world\", seed 0) = %016llx\n", (unsigned long long)h);
 
     if (h == 0) { printf("  FAIL: hash is zero\n"); fail++; }
-    if (strcmp(PLUMSHASH_VERSION, "1.2.0") != 0) {
-        printf("  FAIL: PLUMSHASH_VERSION=%s (want 1.2.0)\n", PLUMSHASH_VERSION);
+    if (strcmp(PLUMSHASH_VERSION, "1.3.0") != 0) {
+        printf("  FAIL: PLUMSHASH_VERSION=%s (want 1.3.0)\n", PLUMSHASH_VERSION);
         fail++;
     }
 

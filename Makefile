@@ -1,4 +1,4 @@
-# PlumsHash v1.2.0 — build, test, and benchmark
+# PlumsHash v1.4.0 — build, test, and benchmark
 # Test/bench sources need a C11 compiler; benches use -march=native.
 
 # `CC ?= clang` never fires: make predefines CC=cc, so ?= sees it as set and the
@@ -28,7 +28,7 @@ BENCHFLAGS := -falign-functions=64 -falign-loops=32
 
 TESTS    := test_sanitize test_quality test_comb16 test_security test_headers \
             smhasher_plums test_edge test_extensive test_hybrid test_hybrid_security \
-            test_hybrid_lifecycle test_mt_chunk test_epoch_race test_map
+            test_hybrid_lifecycle test_mt_chunk test_epoch_race test_map test_bulk
 BENCHES  := bench_compete test_speed bench_hybrid bench_swiss bench_map
 BINS     := $(TESTS) $(BENCHES)
 
@@ -57,6 +57,9 @@ smhasher_plums: smhasher_plums.c plumshash.h
 	$(CC) $(CFLAGS) -o $@ smhasher_plums.c -lm
 
 # The second table structure: key -> value, same probe as the intern pool.
+test_bulk: test_bulk.c plumshash.h
+	$(CC) $(CFLAGS) -o $@ test_bulk.c
+
 test_map: test_map.c plumshash.h plummap.h
 	$(CC) -O1 -g -march=native -Wall -Wextra -pthread \
 		-fsanitize=address,undefined -fno-sanitize-recover=all -o $@ test_map.c
@@ -152,6 +155,7 @@ test: all rudp-test
 	ASAN_OPTIONS=detect_leaks=0 ./test_epoch_race | tail -1
 	ASAN_OPTIONS=detect_leaks=0 ./test_map | tail -1
 	ASAN_OPTIONS=detect_leaks=0 ./examples/rudp/test_rudp | tail -1
+	./test_bulk | tail -1
 
 # Benchmarks. `bench` writes the published min-of-7 tables to bench_results.txt
 # (gitignored) and then raw bandwidth from test_speed. Override the run count

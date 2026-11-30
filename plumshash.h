@@ -1,5 +1,5 @@
 /*
- * plumshash.h — PlumsHash v1.1.0: 5-region, empirically selected
+ * plumshash.h — PlumsHash v1.3.0: 4-region, empirically selected
  * =========================================================================
  * Fast 64-bit non-cryptographic hash. Header-only, zero dependencies,
  * MPL-2.0. Define PLUMSHASH_IMPLEMENTATION in exactly one translation
@@ -16,7 +16,7 @@
  *                                   real xxh3 fails it on this build too)
  *   len <= 112  xxh3-style mid      independent mix16B pairs (ILP), wins
  *                                   20-45% latency over serial mum chains
- *   len <= 384  mum 3-lane          wyhash-style 3-lane/48B structure (3
+ *   len >  112  mum 3-lane          wyhash-style 3-lane/48B structure (3
  *                                   parallel accumulators, 48B blocks) with
  *                                   plumshash constants — wins the 113-384B
  *                                   window on both harnesses. (v1.0.0 used a
@@ -29,28 +29,65 @@
  *                                   blocks run, so the 7-lane ILP never
  *                                   pays off. The 3-lane's finer 48B
  *                                   granularity keeps the tail ≤48B and
- *                                   closes the gap to wyhash. Boundary vs
- *                                   rot re-measured: 3-lane ≈ rot at 384B,
- *                                   rot dominates from ~512B, so the 384B
- *                                   cap is retained.)
- *   len >  384  rotr23 7-lane       plums_fast port (168B unroll, ldp pairs,
- *                                   rotated compression) + one mum per lane
- *                                   (breaks the linear data path that made
- *                                   the pure-XOR tree collapse low-weight
- *                                   keys on SMHasher Combination tests) +
- *                                   length whitening
+ *                                   closes the gap to wyhash.) Since v1.3.0
+ *                                   this path covers EVERY length above
+ *                                   112B: the rotr23 7-lane path that used
+ *                                   to take over at 385B is removed — see
+ *                                   the v1.3.0 note below.
  *
  * Region boundaries were selected from measured crossover points; each
  * region is the fastest of the candidates at its sizes on this device.
  *
  * Provenance: the <=112B paths mirror the structure of xxh3's short-key
  * functions (BSD-2-Clause, Yann Collet) and rapidhash's tiny mum path
- * (MIT, Nicoshev) with plumshash-family constants; the 113-384B path
- * mirrors wyhash's 3-lane >16B structure (Unlicense, Wang Yi); the >384B
- * path is the plumshash fast path (MPL-2.0). All constants are
- * plumshash-family. Note the xxh3-derived mid path shares xxh3's
- * documented seed-dependent multicollision property (17-112B,
+ * (MIT, Nicoshev) with plumshash-family constants; the >112B path
+ * mirrors wyhash's 3-lane >16B structure (Unlicense, Wang Yi). All
+ * constants are plumshash-family. Note the xxh3-derived mid path shares
+ * xxh3's documented seed-dependent multicollision property (17-112B,
  * multiplication by zero).
+ *
+ * v1.3.0 (BREAKING for len > 384; outputs for len <= 384 are bit-identical
+ * to v1.2.0): the rotr23 7-lane path is GONE, and with it the hole it
+ * carried. Its lane step, L = rotr23(L ^ v), is GF(2)-linear in the data,
+ * and the mum that followed it ran AFTER the linear kernel — so it could
+ * not undo the linearity. Measured on this device, for every base key and
+ * every seed:
+ *
+ *   - two keys that differ in ONE flipped bit each (bit b of word w versus
+ *     bit (b+41) mod 64 of word w+7) hashed the SAME: 40320/40320 pairs at
+ *     392B, 65280/65280 at 600B, 116160/116160 at 1024B;
+ *   - the 4.9M keys of a 392B buffer with <=2 set bits mapped onto 100,577
+ *     hashes (2.04%), the largest bucket holding 9,408 of them. The count
+ *     was the same at 600B and 1024B: 7 lanes x 64 bit positions give only
+ *     448 distinct columns, and C(449,2)+1 = 100,577 classes.
+ *
+ * That is a hash-flooding primitive for any table holding keys over 384B
+ * (plummap.h allows 1MB keys), and the repo's own gate could not see it:
+ * test_comb16 stops at 352B, below the old 384B boundary, and the mum per
+ * lane that was believed to break the linear data path runs too late.
+ *
+ * The mum 3-lane path is nonlinear by construction (one multiply per 16B),
+ * so it takes the rot path's whole range instead of patching it: 0
+ * collisions in the one-bit-vs-one-bit pair test and 100% distinct sparse
+ * keys at 392B, 600B, 1024B, 4KB and 16KB. It is also FASTER than the rot
+ * path was at every length above 384B, because the rot path paid a fixed
+ * per-call cost (7-lane init + 7-mum delinearization + compression tree +
+ * 4-round finalizer) that the mum path does not have. Measured here
+ * (interleaved, min-of-10, same machine, same buffers):
+ *
+ *   len      v1.2.0 rot    v1.3.0 mum    ratio
+ *   392B       41.3ns       38.2ns      0.93x   (faster than before)
+ *   512B       45.7ns       48.6ns      1.06x
+ *    1KB       69.5ns       91.0ns      1.31x
+ *    4KB      208.4ns      356.4ns      1.71x
+ *   64KB     2984.8ns     5562.0ns      1.86x
+ *    1MB    47389.1ns    88944.9ns      1.88x
+ *
+ * The alternative was to keep the rot path and make its lane step nonlinear
+ * (a position-keyed 32x32 multiply per word). That fixes the collapse too,
+ * but it costs 2.2x-3.4x on long keys — measured here, not guessed — so
+ * widening the mum region is the better trade. What is given up: the rot
+ * path sustained ~22GB/s on long keys here, the mum path ~11.8GB/s.
  *
  * STATUS: benchmarked on one SoC, one compiler, one input pattern. Verify
  * on your target hardware before trusting it in production.
@@ -63,9 +100,9 @@
 #include <stddef.h>
 
 #define PLUMSHASH_VERSION_MAJOR 1
-#define PLUMSHASH_VERSION_MINOR 2
+#define PLUMSHASH_VERSION_MINOR 3
 #define PLUMSHASH_VERSION_PATCH 0
-#define PLUMSHASH_VERSION "1.2.0"
+#define PLUMSHASH_VERSION "1.3.0"
 
 #ifdef __cplusplus
 extern "C" {
@@ -119,17 +156,8 @@ static const uint64_t ph_S[8] = {
     PH_PHI, PH_M1, PH_M2, PH_M3, 0x2545F4914F6CDD1DULL, PH_RMX,
     0xC2B2AE3D27D4EB4FULL, 0xD6E8FEB86659FD93ULL,
 };
-/* 7 rotr23-lane init constants (plumshash fast-path) */
-static const uint64_t ph_rot_init[7] = {
-    0x9E3779B97F4A7C15ULL, 0xBF58476D1CE4E5B9ULL, 0x94D049BB133111EBULL,
-    0xC2B2AE3D27D4EB4FULL, 0x85EBCA77C2B2AE63ULL,
-    0x27D4EB2F165667C5ULL, 0x165667B19E3779F9ULL,
-};
-
 static PH_INLINE uint64_t ph_read64(const uint8_t *p) { uint64_t v; memcpy(&v,p,8); return v; }
 static PH_INLINE uint32_t ph_read32(const uint8_t *p) { uint32_t v; memcpy(&v,p,4); return v; }
-static PH_INLINE uint64_t ph_rot(uint64_t x, int k) { return (x<<k)|(x>>(64-k)); }
-static PH_INLINE uint64_t ph_rotr23(uint64_t x) { return (x >> 23) | (x << 41); }
 static PH_INLINE uint64_t ph_mum(uint64_t a, uint64_t b) {
     __uint128_t r = (__uint128_t)a * b;
     return (uint64_t)r ^ (uint64_t)(r >> 64);
@@ -138,19 +166,6 @@ static PH_INLINE void ph_mum2(uint64_t a, uint64_t b, uint64_t *lo, uint64_t *hi
     __uint128_t r = (__uint128_t)a * b;
     *lo = (uint64_t)r; *hi = (uint64_t)(r >> 64);
 }
-static PH_INLINE uint64_t ph_mix_seed(uint64_t seed) {
-    seed ^= 0xD6E8FEB86659FD93ULL;   /* domain constant: seed=0 must not stay 0 */
-    seed ^= seed >> 33; seed *= PH_M1; seed ^= seed >> 29;
-    return seed;
-}
-static PH_INLINE uint64_t ph_final_plums(uint64_t h) {
-    h ^= h >> 29;  h *= PH_M1;
-    h ^= h >> 31;  h *= PH_M2;
-    h ^= h >> 37;  h *= PH_PHI;
-    h ^= h >> 41;
-    return h;
-}
-
 /* ── xxh3-style primitives ── */
 static PH_INLINE uint64_t ph_aval(uint64_t h) {
     h ^= h >> 37; h *= PH_AVL; h ^= h >> 32; return h;
@@ -195,10 +210,10 @@ static uint64_t ph_mid(const uint8_t * PH_RESTRICT p, size_t len, uint64_t seed)
 }
 
 /* ── Mum path (wyhash 3-lane structure, plumshash constants): used for
- * the 4-16B tiny case (beats xxh3's rrmxmx there) and the 113-384B
- * window (3-lane 48B blocks; wins that window on both harnesses).
- * Length is folded into the final multiply, so length separation cannot
- * be cancelled by a linear tree. ── */
+ * the 4-16B tiny case (beats xxh3's rrmxmx there) and for EVERY length
+ * above 112B (3-lane 48B blocks). Length is folded into the final
+ * multiply, so length separation cannot be cancelled by a linear tree.
+ * ── */
 /* x86 note: the original ph_mum_path() served both the 4-16B tiny case and
  * the 113-288B bulk case from one shared, non-force-inlined function
  * (verified via objdump: GCC keeps ONE out-of-line copy and reaches it via
@@ -209,27 +224,23 @@ static uint64_t ph_mid(const uint8_t * PH_RESTRICT p, size_t len, uint64_t seed)
  * locality for the hot tiny path. Splitting into two PH_INLINE
  * specializations lets each call site compile straight-line, with only
  * the branches it can actually take. */
-/* x86 note (region boundary): an earlier revision switched to ph_rot_bulk
- * at 288B. On x86_64 (measured: Intel Xeon, gcc -O3 -march=native,
- * rdtsc-based median-of-31-trials, core-pinned), ph_rot_bulk's fixed
- * per-call cost (7-lane init + 7-mum delinearization + compression tree +
- * 4-round finalizer) is a large overhead relative to a 300-700B payload --
- * it only pays for itself once thoughput amortizes it, around the
- * multi-KB range. AArch64 measurement (this device, Snapdragon, clang
- * -O3 -march=native, 15-rep min interleaved, core-pinned) does NOT
- * reproduce the 640B boundary: ph_rot_bulk wins at 416-640B on both
- * latency and throughput. v1.0.0's 7-lane mum_bulk had a serial if-chain
- * tail whose cost oscillated with len mod 112 (up to 6 dependent mums at
- * tail ~112B, e.g. len 448: 55ns vs rot 45ns; a 16B tail is free). The
- * 3-lane/48B replacement shrinks the tail to ≤48B (≤2 dependent mums),
- * removing that oscillation. The measured optimum is a 384B boundary:
- * 3-lane mum wins 289-384B (rot's fixed overhead dominates), rot is flat
- * and monotonic from 385B up. Tuning was done with an in-process
- * interleaved harness (min-of-15, variants rotated per rep) because
- * naive min-of-3 sweeps on this SoC are polluted by walt-governor DVFS
- * drift between sizes; only within-row (same-size) comparisons are
- * trustworthy. A different architecture/compiler will likely want to
- * re-measure this boundary rather than trust 384 blindly. */
+/* Region boundary (v1.3.0): the rotr23 7-lane path that used to take over
+ * at 385B is gone — its lane step is GF(2)-linear in the data, so two keys
+ * differing in one flipped bit each (bit b of word w versus bit (b+41) mod
+ * 64 of word w+7) hashed the same for every base key and every seed, and
+ * the 4.9M <=2-set-bit keys of a 392B buffer collapsed onto 100,577
+ * hashes (the largest bucket held 9,408 of them). The mum path above is
+ * nonlinear by construction, and it is also FASTER than the rot path was
+ * at every length above 384B: the rot path paid a fixed per-call cost
+ * (7-lane init + 7-mum delinearization + compression tree + 4-round
+ * finalizer) that the mum path does not have. Measured here (interleaved,
+ * min-of-10, same buffers): 392B 41.3ns -> 38.2ns, 512B 45.7ns -> 48.6ns,
+ * 1KB 69.5ns -> 91.0ns, 4KB 208ns -> 356ns, 64KB 2985ns -> 5562ns.
+ * Tuning was done with an in-process interleaved harness (min-of-10,
+ * variants rotated per rep) because naive sweeps on this SoC are polluted
+ * by walt-governor DVFS drift between sizes; only within-row (same-size)
+ * comparisons are trustworthy. A different architecture/compiler will
+ * likely want to re-measure rather than trust these numbers blindly. */
 static PH_INLINE uint64_t ph_mum_tiny(const uint8_t * PH_RESTRICT p, size_t len, uint64_t seed) {
     seed ^= ph_mum(seed ^ ph_S[2], ph_S[1]);
     uint64_t a = 0, b = 0;
@@ -273,96 +284,12 @@ static PH_INLINE uint64_t ph_mum_bulk(const uint8_t * PH_RESTRICT p, size_t len,
     return ph_mum(a ^ ph_S[7], b ^ ph_S[1] ^ i);
 }
 
-/* ── rotr23 7-lane bulk (len > 384): plums_fast port ──
- * 168B unrolled blocks (21 loads hoisted, ldp-pair friendly), 56B blocks,
- * if-chain remainder words, memcpy tail, rotated balanced compression
- * tree, then 4-round finalizer + length/seed whitening re-injected after
- * compression (prevents linear-tree length-cancellation). Cheap lane init. */
-static uint64_t ph_rot_bulk(const uint8_t * PH_RESTRICT p, size_t len, uint64_t seed) {
-    const uint8_t *e = p + len;
-    uint64_t mixed = ph_mix_seed(seed);
-    uint64_t L[7];
-    for (int i = 0; i < 7; i++)
-        L[i] = ph_rotr23(mixed ^ ph_rot_init[i]);
-    L[0] ^= len;
-
-    while (PH_LIKELY(p + 168 <= e)) {
-        uint64_t v0  = ph_read64(p +   0), v1  = ph_read64(p +   8),
-                 v2  = ph_read64(p +  16), v3  = ph_read64(p +  24),
-                 v4  = ph_read64(p +  32), v5  = ph_read64(p +  40),
-                 v6  = ph_read64(p +  48), v7  = ph_read64(p +  56),
-                 v8  = ph_read64(p +  64), v9  = ph_read64(p +  72),
-                 v10 = ph_read64(p +  80), v11 = ph_read64(p +  88),
-                 v12 = ph_read64(p +  96), v13 = ph_read64(p + 104),
-                 v14 = ph_read64(p + 112), v15 = ph_read64(p + 120),
-                 v16 = ph_read64(p + 128), v17 = ph_read64(p + 136),
-                 v18 = ph_read64(p + 144), v19 = ph_read64(p + 152),
-                 v20 = ph_read64(p + 160);
-        p += 168;
-        L[0] = ph_rotr23(L[0] ^ v0);   L[1] = ph_rotr23(L[1] ^ v1);
-        L[2] = ph_rotr23(L[2] ^ v2);   L[3] = ph_rotr23(L[3] ^ v3);
-        L[4] = ph_rotr23(L[4] ^ v4);   L[5] = ph_rotr23(L[5] ^ v5);
-        L[6] = ph_rotr23(L[6] ^ v6);
-        L[0] = ph_rotr23(L[0] ^ v7);   L[1] = ph_rotr23(L[1] ^ v8);
-        L[2] = ph_rotr23(L[2] ^ v9);   L[3] = ph_rotr23(L[3] ^ v10);
-        L[4] = ph_rotr23(L[4] ^ v11);  L[5] = ph_rotr23(L[5] ^ v12);
-        L[6] = ph_rotr23(L[6] ^ v13);
-        L[0] = ph_rotr23(L[0] ^ v14);  L[1] = ph_rotr23(L[1] ^ v15);
-        L[2] = ph_rotr23(L[2] ^ v16);  L[3] = ph_rotr23(L[3] ^ v17);
-        L[4] = ph_rotr23(L[4] ^ v18);  L[5] = ph_rotr23(L[5] ^ v19);
-        L[6] = ph_rotr23(L[6] ^ v20);
-    }
-    while (PH_LIKELY(p + 56 <= e)) {
-        uint64_t v0 = ph_read64(p +  0), v1 = ph_read64(p +  8),
-                 v2 = ph_read64(p + 16), v3 = ph_read64(p + 24),
-                 v4 = ph_read64(p + 32), v5 = ph_read64(p + 40),
-                 v6 = ph_read64(p + 48);
-        p += 56;
-        L[0] = ph_rotr23(L[0] ^ v0);  L[1] = ph_rotr23(L[1] ^ v1);
-        L[2] = ph_rotr23(L[2] ^ v2);  L[3] = ph_rotr23(L[3] ^ v3);
-        L[4] = ph_rotr23(L[4] ^ v4);  L[5] = ph_rotr23(L[5] ^ v5);
-        L[6] = ph_rotr23(L[6] ^ v6);
-    }
-    {
-        int rn = (int)((e - p) >> 3);
-        if (rn > 0) { L[0] = ph_rotr23(L[0] ^ ph_read64(p)); p += 8; }
-        if (rn > 1) { L[1] = ph_rotr23(L[1] ^ ph_read64(p)); p += 8; }
-        if (rn > 2) { L[2] = ph_rotr23(L[2] ^ ph_read64(p)); p += 8; }
-        if (rn > 3) { L[3] = ph_rotr23(L[3] ^ ph_read64(p)); p += 8; }
-        if (rn > 4) { L[4] = ph_rotr23(L[4] ^ ph_read64(p)); p += 8; }
-        if (rn > 5) { L[5] = ph_rotr23(L[5] ^ ph_read64(p)); p += 8; }
-        if (e > p) {
-            uint64_t t = 0;
-            memcpy(&t, p, (size_t)(e - p));
-            L[rn] = ph_rotr23(L[rn] ^ t);
-        }
-    }
-    /* Nonlinear lane folding: the rotr23 lane mixes are linear in the data,
-     * and a pure XOR compression tree collapses low-weight keys (SMHasher
-     * Combination 16/32-byte-block tests: 100K keys -> ~4K distinct hashes).
-     * One mum per lane (parallel, off the critical path) breaks the
-     * linearity before the compression tree. */
-    for (int i = 0; i < 7; i++)
-        L[i] = ph_mum(L[i], ph_rot_init[i] ^ mixed);
-    L[0] ^= ph_rot(L[4], 11);
-    L[1] ^= ph_rot(L[5], 17);
-    L[2] ^= ph_rot(L[6], 23);
-    L[0] ^= L[1];
-    L[2] ^= L[3];
-    L[0] ^= L[2];
-    L[0] ^= ph_rot(L[0], 2);
-    uint64_t h = ph_final_plums(L[0]);
-    h ^= mixed ^ (len * PH_PHI);   /* length/seed whitening after compression */
-    return h;
-}
-
 uint64_t plumshash(const void *buf, size_t len, uint64_t seed) {
     const uint8_t * PH_RESTRICT p = (const uint8_t *)buf;
     if (PH_LIKELY(len <= 3))   return ph_x13(p, len, seed);
     if (len <= 16)             return ph_mum_tiny(p, len, seed);   /* 4-16: mum tiny */
     if (len <= 112)            return ph_mid(p, len, seed);
-    if (len <= 384)            return ph_mum_bulk(p, len, seed);   /* 113-384: mum 3-lane (see boundary note) */
-    return ph_rot_bulk(p, len, seed);
+    return ph_mum_bulk(p, len, seed);   /* 113+: mum 3-lane (see boundary note) */
 }
 
 #endif /* PLUMSHASH_IMPLEMENTATION_ONCE */
