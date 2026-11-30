@@ -572,11 +572,15 @@ the pinning caveat above).
 
 ## Testing
 
-`make test` builds everything and runs the quality gate (13 binaries). The
-same two targets run in CI (`.github/workflows/gate.yml`, `make test` then
-`make mutate-map`) on push and pull request — on x86-64 runners, which is
-also the only place the AVX2/SSE2 probe paths are exercised, since the
-developer machine is aarch64/NEON:
+`make test` builds everything and runs the quality gate (15 binaries). The
+same two targets are meant to run in CI (`.github/workflows/gate.yml`, `make
+test` then `make mutate-map`) on push and pull request — on x86-64 runners,
+which is also the only place the AVX2/SSE2 probe paths are exercised, since
+the developer machine is aarch64/NEON. That workflow file is not on `main`
+yet: GitHub rejects workflow files pushed with a token that lacks the
+`workflow` scope, so it is staged in the branch history and lands with one
+push once a scoped token is used. Until then the gate is the two commands
+above, run locally.
 
 | Gate | What it checks |
 |------|----------------|
