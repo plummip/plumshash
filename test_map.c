@@ -164,8 +164,19 @@ static void test_iteration(void) {
     int ok = 1;
     while (pl_map_next(&it, &k, &klen, &v)) {
         if (klen < 3 || k[0] != 'i' || k[1] != '-') { ok = 0; continue; }
-        int idx = atoi(k + 2);
-        if (idx < 0 || idx >= N || seen[idx] || v != (uint64_t)idx) { ok = 0; continue; }
+        /* The map hands back a key and its length, not a C string: the bytes
+         * that follow the key in the arena are padding, so the index is
+         * parsed from exactly klen bytes. atoi() on this buffer would read
+         * the padding — and whether that padding parses as a digit is up
+         * to the allocator, so the test would pass on one machine and
+         * fail on another. */
+        int idx = 0, j;
+        for (j = 2; j < (int)klen; j++) {
+            if (k[j] < '0' || k[j] > '9') { idx = -1; break; }
+            idx = idx * 10 + (k[j] - '0');
+        }
+        if (j != (int)klen || idx < 0 || idx >= N || seen[idx] ||
+            v != (uint64_t)idx) { ok = 0; continue; }
         seen[idx] = 1;
         count++;
     }

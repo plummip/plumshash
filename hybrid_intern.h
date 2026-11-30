@@ -268,7 +268,13 @@ static DataChunk *_arena_chunk_new(uint32_t cap) {
     cap = cap > UINT32_MAX - (IP_ARENA_ALIGN - 1u) ? UINT32_MAX
          : ((cap + (IP_ARENA_ALIGN - 1u)) & ~(uint32_t)(IP_ARENA_ALIGN - 1u));
     if ((size_t)cap > SIZE_MAX - sizeof(DataChunk)) return NULL;
-    DataChunk *c = (DataChunk *)malloc(sizeof(DataChunk) + cap);
+    /* Zeroed, not malloc'd: a location nobody has written yet must read
+     * back as the "never written" marker (generation 0) and not as
+     * whatever the allocator left behind. A resolve that reads an
+     * indeterminate prefix compares it against the handle's generation
+     * field — undefined behaviour that happened to pass under a
+     * sanitizer's poison pattern and failed without one. */
+    DataChunk *c = (DataChunk *)calloc(1, sizeof(DataChunk) + cap);
     assert(c);
     c->next = NULL; c->cap = cap;
     atomic_store_explicit(&c->bump, 0, memory_order_relaxed);
@@ -1069,7 +1075,12 @@ static inline int _pool_claim(const IpTable *t, uint32_t slot, int *was_deleted)
  * for 1024 * 256 boundaries. It is stored in the prefix's 8-bit gen field,
  * which `pool_evict` already bumps to invalidate one entry. */
 static inline uint8_t _pool_gen(const Pool *p, uint8_t tier) {
-    return (uint16_t)((p->epoch[tier == TIER_T1 ? 1 : 0] >> 10) & 0xFFu);
+    uint16_t g = (uint16_t)((p->epoch[tier == TIER_T1 ? 1 : 0] >> 10) & 0xFFu);
+    /* Generation 0 is reserved for "never written": the arena is zeroed,
+     * so an unwritten location reads back as generation 0. A forged
+     * handle that names such a location carries generation 0 too, and the
+     * two would compare equal — so a live entry never carries 0. */
+    return (uint8_t)(g ? g : 1u);
 }
 
 /* Write the entry into a slot we own and publish it: the ctrl byte goes
@@ -1345,9 +1356,11 @@ static void pool_evict(Pool *p, SF_Handle h) {
     /* Masked to the prefix's 8-bit field, as pool_str and pool_copy do: the
      * handle's gen slot is 10 bits wide, and only the low 8 ever name a
      * live entry. */
-    if (gen == ((uint32_t)_handle_gen(h) & 0xFFu)) {
+    if (gen != 0 && gen == ((uint32_t)_handle_gen(h) & 0xFFu)) {
         /* Invalidate the LOCATION: bump its generation, so every handle
-         * pointing at it stops resolving. */
+         * pointing at it stops resolving. The bump may roll to 0 — the
+         * "never written" marker — and then the location stays dead
+         * rather than waking up with a live-looking generation. */
         pfx->lo = (pfx->lo & 0xFFFFFu) | (((gen + 1u) & 0xFFu) << 20);
         /* And drop the entry from the table. The slot index comes from the
          * prefix — the handle names the location, not the slot. */
@@ -1380,7 +1393,12 @@ static const char *pool_str(Pool *p, SF_Handle h, uint32_t *len_out) {
     const uint8_t *base = _arena_at(a, index, _handle_offset(h));
     if (!base) return NULL;
     const IpPrefix *pfx = (const IpPrefix *)base;
-    if (IP_PREFIX_GEN(pfx) != ((uint32_t)_handle_gen(h) & 0xFFu)) return NULL;
+    /* Generation 0 means "never written". A forged handle that names an
+     * unwritten location carries generation 0 as well, so the comparison
+     * below would let it through; a live entry never carries 0, so the
+     * marker never resolves. */
+    uint32_t gen = IP_PREFIX_GEN(pfx);
+    if (gen == 0 || gen != ((uint32_t)_handle_gen(h) & 0xFFu)) return NULL;
     uint32_t len = IP_PREFIX_LEN(pfx);
     /* The length came out of the same forged location, so it is not a
      * bound — the chunk cap is. Without this a handle whose prefix holds
@@ -1424,6 +1442,7 @@ static bool pool_copy(Pool *p, SF_Handle h, char *dst, uint32_t cap, uint32_t *l
     const uint8_t *base = _arena_at(a, index, _handle_offset(h));
     if (!base) return false;
     const IpPrefix *pfx = (const IpPrefix *)base;
+    if (IP_PREFIX_GEN(pfx) == 0) return false;   /* "never written" */
     if (IP_PREFIX_GEN(pfx) != ((uint32_t)_handle_gen(h) & 0xFFu)) return false;
     if (IP_PREFIX_LEN(pfx) != len) return false;
     if (len_out) *len_out = len;

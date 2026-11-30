@@ -148,12 +148,12 @@ endef
 rudp-prereq: examples/rudp/rudp.c examples/rudp/test_rudp.c plumshash.h
 
 rudp-test: rudp-prereq
-	$(CC) -O1 -g -std=c11 -Wall -Wextra -I. -fsanitize=address,undefined \
+	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -I. -fsanitize=address,undefined \
 		-fno-sanitize-recover=all -o examples/rudp/test_rudp examples/rudp/test_rudp.c
 	$(call run_test,ASAN_OPTIONS=detect_leaks=0 ./examples/rudp/test_rudp)
 
 rudp: examples/rudp/rudp.c plumshash.h
-	$(CC) $(CFLAGS) -std=c11 -I. -o examples/rudp/rudp examples/rudp/rudp.c
+	$(CC) $(CFLAGS) -std=gnu11 -I. -o examples/rudp/rudp examples/rudp/rudp.c
 
 # The gate itself: 15 binaries, one run each. The RUDP suite runs here via
 # the rudp-test prerequisite, not a second time in this recipe.
