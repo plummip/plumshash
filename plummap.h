@@ -431,19 +431,19 @@ static PlMap *pl_map_new(uint32_t expected) {
     return m;
 }
 
-static void pl_map_free(PlMap *m) {
+__attribute__((unused)) static void pl_map_free(PlMap *m) {
     if (!m) return;
     _pl_table_free(m->table);
     _pl_arena_free(&m->arena);
     free(m);
 }
 
-static uint32_t pl_map_size(const PlMap *m) { return m ? m->n_entries : 0; }
+__attribute__((unused)) static uint32_t pl_map_size(const PlMap *m) { return m ? m->n_entries : 0; }
 
 /* put: returns false only when the key could not be stored (out of memory,
  * a key over 1 MB, or `m` NULL). `old`, when non-NULL, receives the value
  * the key had before — which makes put a get-and-set in one probe. */
-static bool pl_map_put(PlMap *m, const char *key, uint32_t klen, uint64_t value,
+__attribute__((unused)) static bool pl_map_put(PlMap *m, const char *key, uint32_t klen, uint64_t value,
                        uint64_t *old) {
     if (!m || (!key && klen) || klen > PL_MAP_MAX_KEY) return false;
     uint64_t h = plumshash(key, klen, m->seed);
@@ -491,7 +491,7 @@ static bool pl_map_put(PlMap *m, const char *key, uint32_t klen, uint64_t value,
     return true;
 }
 
-static bool pl_map_get(const PlMap *m, const char *key, uint32_t klen, uint64_t *out) {
+__attribute__((unused)) static bool pl_map_get(const PlMap *m, const char *key, uint32_t klen, uint64_t *out) {
     if (!m || (!key && klen)) return false;
     uint64_t h = plumshash(key, klen, m->seed);
     PlScan sc = _pl_scan(m, m->table, h, key, klen, 0);
@@ -500,7 +500,7 @@ static bool pl_map_get(const PlMap *m, const char *key, uint32_t klen, uint64_t 
     return true;
 }
 
-static bool pl_map_del(PlMap *m, const char *key, uint32_t klen, uint64_t *old) {
+__attribute__((unused)) static bool pl_map_del(PlMap *m, const char *key, uint32_t klen, uint64_t *old) {
     if (!m || (!key && klen)) return false;
     uint64_t h = plumshash(key, klen, m->seed);
     PlScan sc = _pl_scan(m, m->table, h, key, klen, 0);
@@ -525,7 +525,7 @@ typedef struct {
     uint32_t     i;
 } PlMapIter;
 
-static bool pl_map_next(PlMapIter *it, const char **key, uint32_t *klen,
+__attribute__((unused)) static bool pl_map_next(PlMapIter *it, const char **key, uint32_t *klen,
                         uint64_t *value) {
     if (!it || !it->m) return false;
     const PlTable *t = it->m->table;
@@ -551,7 +551,7 @@ typedef struct {
     uint64_t arena_bytes;   /* high-water mark of the key arena */
 } PlMapStats;
 
-static PlMapStats pl_map_stats(const PlMap *m) {
+__attribute__((unused)) static PlMapStats pl_map_stats(const PlMap *m) {
     PlMapStats st = {0};
     if (!m) return st;
     st.entries    = m->n_entries;

@@ -108,7 +108,10 @@ test_hybrid_lifecycle: test_hybrid_lifecycle.c plumshash.h hybrid_intern.h
 
 # ── benchmarks ───────────────────────────────────────────────────────────
 bench_compete: bench_compete.c plumshash.h refs/rapidhash.h refs/wyhash.h refs/xxhash.h refs/t1ha/t1ha2.c
-	$(CC) $(CFLAGS) $(BENCHFLAGS) $(REF) -o $@ bench_compete.c refs/t1ha/t1ha2.c
+	# -Wno-unused-function: refs/t1ha is a vendored third-party reference
+	# implementation, and its helpers are unused in the translation unit
+	# that includes them. The flag is for that file, not for ours.
+	$(CC) $(CFLAGS) $(BENCHFLAGS) $(REF) -Wno-unused-function -o $@ bench_compete.c refs/t1ha/t1ha2.c
 
 test_speed: test_speed.c plumshash.h
 	$(CC) $(CFLAGS) $(BENCHFLAGS) $(REF) -o $@ test_speed.c
