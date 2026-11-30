@@ -1,5 +1,6 @@
 # PlumsHash v1.4.0 — build, test, and benchmark
-# Test/bench sources need a C11 compiler; benches use -march=native.
+# Test/bench sources need a C11 compiler; the instruction set is MARCH
+# (default: native, see below).
 
 # `CC ?= clang` never fires: make predefines CC=cc, so ?= sees it as set and the
 # documented clang default is silently ignored. This idiom replaces only make's
@@ -7,7 +8,15 @@
 ifeq ($(origin CC),default)
 CC       = clang
 endif
-CFLAGS   ?= -O3 -march=native -Wall -Wextra
+
+# MARCH names the instruction set the code is compiled for. "native" is the
+# default: the fastest thing for the machine you build on. The CI overrides
+# it, because the code has a different path per instruction set (SSE2,
+# AVX2, NEON) and "whatever the runner's CPU happens to be" is not a plan.
+# The knobs that are not the default build: MARCH=x86-64 (SSE2),
+# MARCH=x86-64-v3 (AVX2), MARCH=armv8-a (NEON).
+MARCH    ?= native
+CFLAGS   ?= -O3 -march=$(MARCH) -Wall -Wextra
 REF      := -Irefs -Irefs/t1ha -I.
 
 # On AArch64 the compiler outlines every atomic read-modify-write into a
@@ -61,7 +70,7 @@ test_bulk: test_bulk.c plumshash.h
 	$(CC) $(CFLAGS) -o $@ test_bulk.c
 
 test_map: test_map.c plumshash.h plummap.h
-	$(CC) -O1 -g -march=native -Wall -Wextra -pthread \
+	$(CC) -O1 -g -march=$(MARCH) -Wall -Wextra -pthread \
 		-fsanitize=address,undefined -fno-sanitize-recover=all -o $@ test_map.c
 
 # The epoch boundary against concurrent readers: ASan is the test (the old
@@ -80,7 +89,7 @@ test_hybrid: test_hybrid.c plumshash.h hybrid_intern.h
 	$(CC) $(CFLAGS) -pthread -o $@ test_hybrid.c
 
 test_hybrid_security: test_hybrid_security.c plumshash.h hybrid_intern.h
-	$(CC) -O1 -g -march=native -pthread -fsanitize=address,undefined \
+	$(CC) -O1 -g -march=$(MARCH) -pthread -fsanitize=address,undefined \
 		-fno-sanitize-recover=all -o $@ test_hybrid_security.c
 
 # Concurrent inserts ACROSS an arena chunk boundary: the chunk bookkeeping
@@ -94,7 +103,7 @@ test_mt_chunk: test_mt_chunk.c plumshash.h hybrid_intern.h
 # Slot lifecycle: evict/epoch delete semantics (tombstones), dedup across a
 # deleted slot, and churn that must not exhaust the table.
 test_hybrid_lifecycle: test_hybrid_lifecycle.c plumshash.h hybrid_intern.h
-	$(CC) -O1 -g -march=native -pthread -fsanitize=address,undefined \
+	$(CC) -O1 -g -march=$(MARCH) -pthread -fsanitize=address,undefined \
 		-fno-sanitize-recover=all -o $@ test_hybrid_lifecycle.c
 
 # ── benchmarks ───────────────────────────────────────────────────────────
