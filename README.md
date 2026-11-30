@@ -572,8 +572,9 @@ the pinning caveat above).
 
 ## Testing
 
-`make test` builds everything and runs the quality gate (15 binaries). The
-same two targets are meant to run in CI (`.github/workflows/gate.yml`, `make
+`make test` builds everything and runs the quality gate (15 binaries). Every
+binary's exit status is checked, not just the line it prints, so a failing
+test fails the gate. The same two targets are meant to run in CI (`.github/workflows/gate.yml`, `make
 test` then `make mutate-map`) on push and pull request — on x86-64 runners,
 which is also the only place the AVX2/SSE2 probe paths are exercised, since
 the developer machine is aarch64/NEON. That workflow file is not on `main`

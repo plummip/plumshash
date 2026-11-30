@@ -38,7 +38,7 @@ all: $(BINS)
 
 # ── tests ────────────────────────────────────────────────────────────────
 test_sanitize: test_sanitize.c plumshash.h
-	$(CC) -O1 -g -fsanitize=address,undefined -o $@ test_sanitize.c
+	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -o $@ test_sanitize.c
 
 test_quality: test_quality.c plumshash.h
 	$(CC) $(CFLAGS) -o $@ test_quality.c -lm
@@ -126,36 +126,57 @@ bench_map: bench_map.c plumshash.h plummap.h
 # fail on an empty/errored run.
 # The RUDP example: its protocol claims as tests — it really drops packets,
 # really rebuilds them, and dies if the checksum covers its own field.
+#
+# run_test runs one test binary, prints its summary line, keeps its stderr
+# in the log, and FAILS the recipe when the binary fails.
+#
+# `cmd | tail -1` could not do the last part: in a POSIX shell the pipeline's
+# exit status is the LAST command's, so `tail` swallowed every failure and
+# `make test` exited 0 over a broken binary. Measured: a test_edge that exits
+# 1 still gave `make test` exit 0 — the gate reported success over a failing
+# test, and CI would have been green over the same hole. `set -o pipefail` is
+# not the fix either: the CI runner's /bin/sh is dash, which has no pipefail.
+# So the status is captured here instead, and the summary line is unchanged.
+#
+# Usage:   $(call run_test,./test_binary)
+#          $(call run_test,ASAN_OPTIONS=detect_leaks=0 ./test_binary)
+#          $(call run_test,./test_binary,RESULTS)   # pick the summary line
+define run_test
+@mkdir -p build; echo "  > $(1)"; $(1) > build/.test.$$$$.out 2> build/.test.$$$$.err; rc=$$?; cat build/.test.$$$$.err >&2; if [ -n "$(2)" ]; then grep -E "$(2)" build/.test.$$$$.out | tail -1; else tail -1 build/.test.$$$$.out; fi; rm -f build/.test.$$$$.out build/.test.$$$$.err; if [ $$rc -ne 0 ]; then echo "FAILED: $(1) (exit $$rc)" >&2; exit $$rc; fi
+endef
+
 rudp-prereq: examples/rudp/rudp.c examples/rudp/test_rudp.c plumshash.h
 
 rudp-test: rudp-prereq
 	$(CC) -O1 -g -std=c11 -Wall -Wextra -I. -fsanitize=address,undefined \
 		-fno-sanitize-recover=all -o examples/rudp/test_rudp examples/rudp/test_rudp.c
-	ASAN_OPTIONS=detect_leaks=0 ./examples/rudp/test_rudp | tail -1
+	$(call run_test,ASAN_OPTIONS=detect_leaks=0 ./examples/rudp/test_rudp)
 
 rudp: examples/rudp/rudp.c plumshash.h
 	$(CC) $(CFLAGS) -std=c11 -I. -o examples/rudp/rudp examples/rudp/rudp.c
 
+# The gate itself: 15 binaries, one run each. The RUDP suite runs here via
+# the rudp-test prerequisite, not a second time in this recipe.
 test: all rudp-test
-	ASAN_OPTIONS=detect_leaks=0 ./test_sanitize | tail -1
-	./test_quality | tail -1
-	@out=$$(./test_comb16); \
+	$(call run_test,ASAN_OPTIONS=detect_leaks=0 ./test_sanitize)
+	$(call run_test,./test_quality)
+	@out=$$(./test_comb16); rc=$$?; \
 	 rows=$$(printf '%s\n' "$$out" | grep -c 'maxgroup='); \
 	 bad=$$(printf '%s\n' "$$out" | grep 'maxgroup=' | grep -vc 'distinct, maxgroup=1' || true); \
-	 if [ "$$rows" -eq 66 ] && [ "$$bad" -eq 0 ]; then echo "  comb16: $$rows rows, 0 not fully distinct"; \
+	 if [ "$$rc" -ne 0 ]; then echo "  FAIL: test_comb16 exited $$rc"; exit $$rc; \
+	 elif [ "$$rows" -eq 66 ] && [ "$$bad" -eq 0 ]; then echo "  comb16: $$rows rows, 0 not fully distinct"; \
 	 else { echo "  FAIL: comb16 rows=$$rows (want 66) bad=$$bad (want 0)"; printf '%s\n' "$$out" | grep -v 'distinct, maxgroup=1'; exit 1; }; fi
-	./test_security | tail -1
-	./test_headers | tail -1
-	./test_edge | tail -1
-	./test_extensive | grep -E 'RESULTS' | tail -1
-	./test_hybrid | tail -1
-	ASAN_OPTIONS=detect_leaks=0 ./test_hybrid_security | tail -1
-	ASAN_OPTIONS=detect_leaks=0 ./test_hybrid_lifecycle | tail -1
-	./test_mt_chunk | tail -1
-	ASAN_OPTIONS=detect_leaks=0 ./test_epoch_race | tail -1
-	ASAN_OPTIONS=detect_leaks=0 ./test_map | tail -1
-	ASAN_OPTIONS=detect_leaks=0 ./examples/rudp/test_rudp | tail -1
-	./test_bulk | tail -1
+	$(call run_test,./test_security)
+	$(call run_test,./test_headers)
+	$(call run_test,./test_edge)
+	$(call run_test,./test_extensive,RESULTS)
+	$(call run_test,./test_hybrid)
+	$(call run_test,ASAN_OPTIONS=detect_leaks=0 ./test_hybrid_security)
+	$(call run_test,ASAN_OPTIONS=detect_leaks=0 ./test_hybrid_lifecycle)
+	$(call run_test,./test_mt_chunk)
+	$(call run_test,ASAN_OPTIONS=detect_leaks=0 ./test_epoch_race)
+	$(call run_test,ASAN_OPTIONS=detect_leaks=0 ./test_map)
+	$(call run_test,./test_bulk)
 
 # Benchmarks. `bench` writes the published min-of-7 tables to bench_results.txt
 # (gitignored) and then raw bandwidth from test_speed. Override the run count
