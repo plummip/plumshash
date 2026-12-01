@@ -31,8 +31,14 @@ int main(void) {
     printf("  hash(\"hello, world\", seed 0) = %016llx\n", (unsigned long long)h);
 
     if (h == 0) { printf("  FAIL: hash is zero\n"); fail++; }
-    if (strcmp(PLUMSHASH_VERSION, "1.3.0") != 0) {
-        printf("  FAIL: PLUMSHASH_VERSION=%s (want 1.3.0)\n", PLUMSHASH_VERSION);
+    /* Compare the string against the numbers rather than a literal, so a
+     * version bump is one edit (the macros) and this test still fails if the
+     * two ever disagree. */
+    char want[16];
+    snprintf(want, sizeof want, "%d.%d.%d", PLUMSHASH_VERSION_MAJOR,
+             PLUMSHASH_VERSION_MINOR, PLUMSHASH_VERSION_PATCH);
+    if (strcmp(PLUMSHASH_VERSION, want) != 0) {
+        printf("  FAIL: PLUMSHASH_VERSION=%s (want %s)\n", PLUMSHASH_VERSION, want);
         fail++;
     }
 

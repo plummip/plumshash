@@ -300,7 +300,11 @@ static void test_flood_simulation(void) {
      * hoping to cause clustering in the hash table.
      * We measure how many keys hash to the same bucket (bottom 16 bits). */
     const int N = 100000;
-    uint64_t seed = (uint64_t)time(NULL);
+    /* Fixed, not time(NULL): this is a statistical assertion on one seed, and
+     * a clock-derived seed made it fail about 1 run in 12 (measured 2/25).
+     * A test that fails on its own is a test nobody can read a real change
+     * from. */
+    uint64_t seed = 0x5DEECE66D5DEECE6ULL;
     int buckets[65536] = {0};
     uint8_t key[32];
     memset(key, 0, 32);

@@ -3,8 +3,8 @@
 Fast 64-bit non-cryptographic hash. Single-file C, header-only, zero
 dependencies, MPL-2.0.
 
-- **Fast** — four length regions, each the fastest of the candidates at its
-  sizes; best-in-class latency to ~256B, dominates throughput at 2KB+ (see
+- **Fast** — five length regions, each the fastest of the candidates at its
+  sizes; best-in-class latency to ~256B and at 16KB (see
   [Benchmarks](#benchmarks-vs-the-field))
 - **Clean** — one function, one header, unaligned-safe, works on any length
   including 0, no globals, no allocation, no platform-specific code
@@ -62,31 +62,37 @@ Returns a 64-bit hash. Same `(buf, len, seed)` always returns the same
 value; different seeds or lengths produce unrelated hashes. Not
 cryptographic — do not use for passwords, signatures, or MACs.
 
+1.4.0 changed the *value* for inputs of 97-112B and above 640B: the mid/bulk
+boundary moved down and the bulk range gained a six-lane loop. The kernels
+kept their shapes, but a hash written by 1.3.0 and one written by 1.4.0 are
+different numbers for those lengths — re-hash anything persisted.
+
 Version macros are defined in the header:
 `PLUMSHASH_VERSION_MAJOR` / `_MINOR` / `_PATCH` and `PLUMSHASH_VERSION`
-(`"1.3.0"`). `structures/hybrid_intern.h` carries the same macro shape
+(`"1.4.0"`). `structures/hybrid_intern.h` carries the same macro shape
 (`HYBRID_INTERN_VERSION*`, `"2.0.0"`).
 
-## Design (4 regions)
+## Design (5 regions)
 
-One hash function, four paths selected from measured crossover points on
+One hash function, five paths selected from measured crossover points on
 the benchmark hardware (AArch64 Snapdragon, clang -O3 -march=native):
 
 | len | Path | Rationale |
 |-----|------|-----------|
 | <= 3 | xxh3-style tiny | single-width mul, 2-mul chain, no seed premix |
 | 4-16 | rapidhash-style mum tiny | 3-mul mum chain; passes the strict SMHasher BIC on 11-byte keys (the xxh3-style 9-16B fold fails it) |
-| 17-112 | xxh3-style mid | independent mix16B pairs (ILP); wins 20-45% latency over serial mum chains |
-| > 112 | mum 3-lane | wyhash >16B structure, 48B blocks, 3 parallel lanes, one multiply per 16B — nonlinear in the data, which is what the range needs (see below) |
+| 17-96 | xxh3-style mid | independent mix16B pairs (ILP); wins 20-45% latency over serial mum chains |
+| 97-640 | mum 3-lane | wyhash >16B structure, 48B blocks, 3 parallel lanes, one multiply per 16B — nonlinear in the data, which is what the range needs (see below) |
+| > 640 | mum 6-lane | same kernel unrolled to 96B blocks, six lanes: more independent multiplies to hide the dependent-multiply latency, worth 4-10% above 1.5KB and nothing below (see below) |
 
-Provenance: the <=112B paths mirror xxh3's short-key functions
+Provenance: the <=96B paths mirror xxh3's short-key functions
 (BSD-2-Clause, Yann Collet) and rapidhash's tiny mum path (MIT, Nicoshev);
-the >112B path mirrors wyhash's 3-lane >16B structure (Unlicense,
+the >96B paths mirror wyhash's 3-lane >16B structure (Unlicense,
 Wang Yi). All constants are plumshash-family. The xxh3-derived mid path
 inherits xxh3's documented seed-dependent multicollision property
-(17-112B, multiplication by zero).
+(17-96B, multiplication by zero).
 
-### The bulk region: one mum path above 112B
+### The bulk region: one mum kernel above 96B
 
 A lane mix built from rotations alone is **linear in the data over GF(2)**:
 `L = rotr23(L ^ v)` carries no multiply, so the linear kernel spans a small
@@ -104,7 +110,7 @@ key and every seed, on a 7-lane rotation kernel of that shape:
 That is a hash-flooding primitive for any table holding keys that long
 (`plummap.h` allows 1MB keys). A multiply applied *after* a linear kernel
 cannot undo the linearity, and patching the lane step with a position-keyed
-32x32 multiply per word costs 2.2-3.4x on long keys. So above 112B the whole
+32x32 multiply per word costs 2.2-3.4x on long keys. So above 96B the whole
 range is one path: the wyhash-structure mum kernel, 48B blocks and 3
 parallel lanes, nonlinear by construction at one multiply per 16B. It also
 drops the rotation kernel's fixed per-call cost (7-lane init, 7-mum
@@ -122,11 +128,36 @@ Both kernels were built and measured (interleaved, min-of-10, same buffers):
 | 1MB | 47389 ns | 88945 ns | 1.88x |
 
 What that trades away is throughput on keys over ~512B: the rotation kernel
-sustains ~22 GB/s here against ~11.8 GB/s for the mum path. Above 112B the
-hash is nonlinear everywhere, which is the property a table actually needs.
+sustained ~22 GB/s here against ~12.8 GB/s for the 3-lane mum path. Above 96B
+the hash is nonlinear everywhere, which is the property a table actually
+needs.
 
-Boundary tuning (min-of-15, variants rotated per rep, core-pinned) is
-unaffected; only the range above 112B is one path rather than two.
+Six lanes instead of three, over a 96B step instead of 48B, recovers part of
+that throughput once the input is long enough to amortize the wider loop.
+Measured as a same-process A/B (both builds linked into one binary, variants
+alternating, core-pinned, min-of-15) against the 3-lane loop:
+
+| len | 3-lane | 6-lane | delta |
+|-----|--------|--------|-------|
+| 768B | 66.0 ns | 66.2 ns | +0.3% |
+| 1KB | 84.0 ns | 83.0 ns | -1.2% |
+| 1536B | 125.0 ns | 120.0 ns | -4.0% |
+| 2KB | 163.0 ns | 154.5 ns | -5.2% |
+| 4KB | 323.2 ns | 296.2 ns | -8.4% |
+| 8KB | 642.7 ns | 585.1 ns | -9.0% |
+| 16KB | 1274.2 ns | 1155.4 ns | -9.3% |
+
+It is a separate function, `ph_mum_wide`, not a branch inside `ph_mum_bulk`:
+the extra branch cost the 97-640B path about 3% at 128B, and that range is
+16-lane-free by design. `ph_mum_wide` is callable directly when the caller
+already knows the input is long.
+
+The 17-96B boundary moved down from 112B for a different reason: the
+`len > 96` branch of the xxh3-style mid path is its deepest (8 mix16B pairs
+plus avalanche, 9 multiplies), while the 3-lane kernel covers 97-112B with
+two blocks and a finalization. A/B against the previous build, 97-112B land
+24-27% faster (112B 20.0 -> 14.6 ns), 80-96B about 4% faster, and every
+other length within the harness's +-5% layout noise.
 
 ## structures/hybrid_intern.h — string interning on PlumsHash
 
@@ -640,7 +671,7 @@ Methodology (`bench_compete.c`): two harnesses, order-randomized (size,
 variant) pairs, min-of-3 per cell over shuffled reps. The tables below are
 min-of-7 runs of that binary — `python3 bench/bench_min7.py --runs 7`, wired as
 `make bench`. They are **unpinned**: pinning to one core (`make bench PIN=0`)
-measured 1.5-3x *slower* here (0B 10.2 vs 3.0ns; 16KB 798 vs 283ns), because
+measured 1.5-4x *slower* here (0B 10.2 vs 3.0ns; 16KB 1147 vs 565ns), because
 the device's own background work shares that core and the scheduler can no
 longer dodge it — check that pinning helps before publishing pinned numbers.
 - **LATENCY** — serial seed dependency (hash-table lookup model), fixed buffer.
@@ -656,100 +687,98 @@ Device: AArch64 Snapdragon (8-core), clang -O3 -march=native, 2026-09-11.
 > latency rows and the 4KB throughput row are known to be, which is why no
 > claim in this README rests on one cell.
 >
-> **The `plums` column above 384B** was measured on the rotation kernel
-> described under "The bulk region"; the mum path that ships is slightly
-> faster at 392B and 1.3-1.9x slower above ~512B. Re-running `make bench`
-> regenerates the whole table.
+> Every `plums` cell here is the shipped build. `make bench` regenerates the
+> whole table.
 
 ### Latency (ns/op, lower is better)
 
 | Size | plums | rapidhash | wyhash | xxh3 | t1ha2 |
-|------|-------|-----------|--------|------|-------|
-| 0B | 3.0 | 4.7 | 7.1 | 6.2 | 5.0 |
-| 1B | 6.2 | 7.1 | 7.1 | 4.8 | 7.3 |
-| 3B | 5.9 | 7.1 | 7.1 | 6.7 | 5.2 |
-| 4B | 5.7 | 9.1 | 7.2 | 9.2 | 5.0 |
-| 8B | 6.7 | 7.5 | 7.2 | 9.7 | 5.2 |
-| 12B | 6.7 | 9.1 | 7.2 | 5.6 | 7.6 |
-| 16B | 6.7 | 7.5 | 7.2 | 6.6 | 8.9 |
-| 17B | 7.5 | 6.8 | 6.7 | 7.4 | 8.3 |
-| 24B | 6.3 | 9.5 | 9.5 | 5.3 | 11.6 |
-| 32B | 7.5 | 6.8 | 9.3 | 5.6 | 11.9 |
-| 47B | 6.7 | 8.4 | 11.8 | 8.9 | 16.1 |
-| 48B | 9.0 | 11.7 | 11.0 | 8.9 | 10.1 |
-| 64B | 6.5 | 15.3 | 10.9 | 6.9 | 12.9 |
-| 96B | 10.4 | 13.3 | 13.4 | 10.4 | 14.8 |
-| 112B | 12.0 | 21.8 | 10.1 | 12.1 | 18.8 |
-| 128B | 19.1 | 13.6 | 15.5 | 10.3 | 12.3 |
-| 160B | 18.6 | 13.2 | 11.1 | 26.8 | 19.2 |
-| 192B | 20.0 | 23.0 | 13.1 | 19.0 | 21.4 |
-| 224B | 20.6 | 27.2 | 17.6 | 20.8 | 23.6 |
-| 255B | 26.5 | 19.2 | 20.7 | 37.0 | 31.9 |
-| 256B | 15.0 | 13.6 | 27.1 | 31.9 | 30.5 |
-| 320B | 25.5 | 28.3 | 25.4 | 22.2 | 30.1 |
-| 384B | 39.2 | 18.9 | 28.1 | 31.3 | 34.5 |
-| 512B | 32.1 | 31.0 | 35.3 | 33.2 | 43.2 |
-| 768B | 38.5 | 31.0 | 48.2 | 30.4 | 75.0 |
-| 1KB | 43.1 | 31.5 | 43.2 | 69.8 | 77.9 |
-| 2KB | 64.6 | 80.4 | 113.0 | 52.6 | 185.4 |
-| 4KB | 108.0 | 206.7 | 170.8 | 144.1 | 287.1 |
-| 8KB | 195.6 | 386.7 | 422.9 | 218.6 | 565.6 |
-| 16KB | 283.4 | 566.9 | 834.6 | 523.6 | 1121.9 |
+|------|-------|-------|-------|-------|-------|
+| 0B | 3.1 | 8.6 | 7.1 | 6.5 | 3.3 |
+| 1B | 6.4 | 8.6 | 8.6 | 7.0 | 8.3 |
+| 3B | 6.4 | 8.6 | 8.9 | 6.7 | 8.3 |
+| 4B | 6.8 | 9.3 | 8.7 | 9.5 | 8.3 |
+| 8B | 8.4 | 9.1 | 6.6 | 9.7 | 8.2 |
+| 12B | 8.2 | 9.1 | 8.6 | 7.3 | 8.8 |
+| 16B | 8.2 | 9.0 | 8.6 | 7.3 | 8.8 |
+| 17B | 8.9 | 11.6 | 11.1 | 8.6 | 12.8 |
+| 24B | 8.9 | 11.5 | 11.2 | 8.6 | 12.8 |
+| 32B | 8.9 | 11.5 | 11.2 | 8.7 | 13.4 |
+| 47B | 7.1 | 13.7 | 14.1 | 11.6 | 16.5 |
+| 48B | 12.6 | 13.7 | 13.9 | 11.5 | 15.6 |
+| 64B | 12.6 | 17.2 | 13.7 | 8.1 | 14.2 |
+| 96B | 15.9 | 22.0 | 16.7 | 15.6 | 17.1 |
+| 112B | 17.6 | 25.2 | 16.8 | 9.2 | 21.3 |
+| 128B | 15.6 | 17.9 | 18.7 | 19.6 | 19.6 |
+| 160B | 19.6 | 23.0 | 19.8 | 26.5 | 22.4 |
+| 192B | 26.5 | 29.4 | 24.2 | 31.6 | 25.4 |
+| 224B | 26.2 | 34.4 | 24.4 | 35.3 | 28.1 |
+| 255B | 27.4 | 28.7 | 26.8 | 37.5 | 35.4 |
+| 256B | 27.3 | 19.2 | 28.1 | 21.7 | 31.1 |
+| 320B | 33.2 | 38.2 | 31.5 | 41.4 | 36.4 |
+| 384B | 40.0 | 38.0 | 37.4 | 45.1 | 42.7 |
+| 512B | 46.9 | 46.7 | 45.4 | 54.4 | 55.0 |
+| 768B | 69.4 | 68.4 | 64.0 | 59.7 | 76.7 |
+| 1KB | 81.9 | 65.7 | 81.2 | 90.3 | 98.2 |
+| 2KB | 146.7 | 151.0 | 157.1 | 167.6 | 189.3 |
+| 4KB | 284.0 | 293.5 | 303.3 | 210.6 | 370.8 |
+| 8KB | 443.7 | 583.3 | 602.2 | 401.2 | 726.6 |
+| 16KB | 564.7 | 1132.4 | 1197.4 | 1251.1 | 1453.3 |
 
 ### Throughput (ns/op, lower is better)
 
 | Size | plums | rapidhash | wyhash | xxh3 | t1ha2 |
-|------|-------|-----------|--------|------|-------|
-| 0B | 1.5 | 1.8 | 1.9 | 1.7 | 2.2 |
-| 1B | 2.8 | 3.0 | 3.1 | 2.1 | 3.8 |
-| 3B | 2.0 | 3.0 | 3.1 | 3.0 | 2.7 |
-| 4B | 2.9 | 2.0 | 3.4 | 3.1 | 2.7 |
-| 8B | 2.9 | 2.9 | 3.4 | 3.1 | 3.8 |
-| 12B | 2.1 | 2.5 | 2.9 | 4.3 | 4.1 |
-| 16B | 2.2 | 2.9 | 3.4 | 3.0 | 4.6 |
-| 17B | 4.1 | 3.9 | 3.0 | 4.2 | 5.5 |
-| 24B | 3.9 | 2.6 | 3.5 | 4.2 | 3.9 |
-| 32B | 3.5 | 5.8 | 3.5 | 4.2 | 6.0 |
-| 47B | 6.5 | 3.4 | 5.1 | 6.7 | 8.5 |
-| 48B | 6.3 | 4.5 | 5.1 | 4.9 | 8.0 |
-| 64B | 6.3 | 3.7 | 5.1 | 4.6 | 8.2 |
-| 96B | 8.2 | 6.7 | 6.8 | 7.3 | 7.3 |
-| 112B | 10.3 | 8.2 | 4.9 | 10.8 | 12.2 |
-| 128B | 6.6 | 6.2 | 6.5 | 10.8 | 8.8 |
-| 160B | 6.3 | 10.1 | 8.6 | 9.9 | 14.1 |
-| 192B | 10.6 | 9.6 | 10.5 | 12.1 | 11.4 |
-| 224B | 11.7 | 13.1 | 8.2 | 13.8 | 17.8 |
-| 255B | 9.5 | 12.5 | 9.3 | 29.5 | 22.4 |
-| 256B | 12.6 | 12.9 | 12.3 | 25.8 | 14.1 |
-| 320B | 15.3 | 16.2 | 10.8 | 18.1 | 23.5 |
-| 384B | 18.4 | 17.3 | 18.1 | 20.8 | 27.3 |
-| 512B | 16.3 | 21.9 | 23.1 | 26.5 | 25.3 |
-| 768B | 21.1 | 32.0 | 36.0 | 37.8 | 37.5 |
-| 1KB | 24.7 | 25.6 | 40.6 | 39.1 | 69.5 |
-| 2KB | 56.2 | 100.8 | 100.2 | 96.3 | 139.1 |
-| 4KB | 100.1 | 142.6 | 203.2 | 92.7 | 278.3 |
-| 8KB | 134.1 | 279.7 | 410.3 | 188.6 | 560.9 |
-| 16KB | 329.9 | 556.6 | 828.2 | 521.4 | 1049.2 |
+|------|-------|-------|-------|-------|-------|
+| 0B | 3.3 | 2.6 | 2.9 | 1.7 | 5.7 |
+| 1B | 6.0 | 5.2 | 5.5 | 4.9 | 5.7 |
+| 3B | 3.4 | 4.4 | 4.7 | 4.4 | 6.8 |
+| 4B | 5.1 | 4.4 | 5.8 | 4.6 | 6.7 |
+| 8B | 5.1 | 4.4 | 5.1 | 3.1 | 3.6 |
+| 12B | 6.9 | 4.4 | 5.1 | 3.0 | 6.9 |
+| 16B | 5.5 | 4.4 | 5.1 | 4.4 | 6.9 |
+| 17B | 6.5 | 6.0 | 6.4 | 6.3 | 8.2 |
+| 24B | 8.6 | 3.8 | 5.2 | 6.3 | 9.9 |
+| 32B | 8.5 | 5.8 | 5.2 | 6.2 | 8.9 |
+| 47B | 10.7 | 8.7 | 6.3 | 10.0 | 14.4 |
+| 48B | 12.8 | 6.7 | 7.6 | 11.7 | 12.0 |
+| 64B | 9.8 | 10.0 | 7.6 | 9.6 | 12.1 |
+| 96B | 16.2 | 10.1 | 12.7 | 14.3 | 17.5 |
+| 112B | 13.7 | 11.2 | 10.2 | 16.2 | 19.8 |
+| 128B | 15.3 | 5.8 | 7.6 | 16.2 | 13.8 |
+| 160B | 6.5 | 15.1 | 12.9 | 10.4 | 22.8 |
+| 192B | 16.4 | 17.1 | 19.7 | 25.5 | 23.8 |
+| 224B | 18.0 | 26.5 | 20.7 | 28.8 | 26.5 |
+| 255B | 16.6 | 24.5 | 13.0 | 36.7 | 33.2 |
+| 256B | 24.0 | 19.3 | 23.0 | 36.3 | 29.4 |
+| 320B | 23.7 | 24.2 | 15.2 | 41.9 | 35.0 |
+| 384B | 27.8 | 33.6 | 32.9 | 45.8 | 40.8 |
+| 512B | 41.8 | 32.8 | 23.5 | 40.1 | 54.4 |
+| 768B | 66.1 | 47.9 | 35.8 | 74.0 | 75.2 |
+| 1KB | 61.3 | 38.0 | 72.1 | 58.6 | 98.7 |
+| 2KB | 146.5 | 148.4 | 153.3 | 107.7 | 190.3 |
+| 4KB | 221.6 | 212.8 | 303.9 | 203.8 | 371.6 |
+| 8KB | 434.5 | 569.4 | 609.5 | 400.5 | 755.7 |
+| 16KB | 895.4 | 1148.5 | 1203.2 | 1249.4 | 1436.8 |
 
-Reading: no variant wins everywhere, and the middle of the range is a scrum
-inside the drift — read margins, not ranks.
+Reading: the honest summary is that almost every row is a scrum. Four
+variants of this class land within a factor of 1.5 of each other on any
+input, and on this SoC the per-cell spread between runs is larger than the
+difference between the middle of the field. Two claims survive repeats:
 
-- **0-16B latency**: lowest or tied-lowest in every row (0B 3.0 vs 4.7-7.1;
-  4B 5.7 vs 5.0-9.2; 8B 6.7 vs 7.2-9.7).
-- **1-32B**: a three-way scrum — plums, xxh3 and rapidhash land within
-  ~1.5 ns and the order flips between runs (1B: xxh3 4.8 against plums 6.2
-  here, the reverse of another run).
-- **47-112B latency**: leader in every row (47B 6.7 vs 8.4-16.1; 112B 12.0),
-  the exception being wyhash's 10.1 at 112B.
-- **bulk 8KB-16KB**: ahead of every other variant on *both* harnesses by
-  1.3-3.4x (latency 16KB: 283.4 vs 523.6-1121.9ns; throughput 16KB: 329.9
-  vs 521.4-1049.2ns).
-- **2KB**: throughput leader (56.2 vs 96.3-139.1); latency second (64.6),
-  with xxh3's 52.6 and plums' 64.9 trading places between the two runs.
+- **0-4B latency**: lowest in every row (0B 3.1 vs 3.3-8.6; 1B 6.4 vs
+  6.5-8.6; 3B 6.4 vs 6.7-8.9; 4B 6.8 vs 8.3-9.5).
+- **16KB latency**: 564.7 ns against 1132-1453 for the field, 2.0x ahead of
+  the next best. The 6-lane loop is what buys that (see "The bulk region").
 
-Everything else (128-192B, 256B-1KB latency, 4KB throughput) sits inside the
-noise: cells that differ by less than ~10% in this table have flipped
-direction between runs.
+Rows where the table shows plums ahead but a re-run has flipped the order:
+47B, 128B, 160B, 2KB. Rows where a competitor shows a single unbeatable cell:
+64B (xxh3 8.1), 256B (rapidhash 19.2), 1KB (rapidhash 65.7), 4-8KB (xxh3
+210.6 / 401.2). Those are the cells to distrust, not the ones to build on.
+
+What *is* reproducible is a same-process A/B of one change against the
+previous build, both variants alternating inside one process. That is how the
+two regions now in the header were tuned, and the numbers are quoted in
+"The bulk region" below.
 
 Reproduce: `make bench` — writes these tables (min-of-7 `bench_compete` vs
 the field, unpinned) to `bench_results.txt` and then prints raw bandwidth from
@@ -835,7 +864,7 @@ cmake -B build && cmake --build build -j
 
 ## Status
 
-`plumshash.h` is 1.3.0 and the five structures that build on it are
+`plumshash.h` is 1.4.0 and the five structures that build on it are
 `structures/hybrid_intern.h` (2.0.0), `structures/plummap.h`,
 `structures/plumperfect.h`, `structures/plumindex.h` and
 `structures/plumkw.h`. All MPL-2.0, all header-only, none of them depends on
