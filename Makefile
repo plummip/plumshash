@@ -38,7 +38,7 @@ BENCHFLAGS := -falign-functions=64 -falign-loops=32
 TESTS    := test_sanitize test_quality test_comb16 test_security test_headers \
             smhasher_plums test_edge test_extensive test_hybrid test_hybrid_security \
             test_hybrid_lifecycle test_mt_chunk test_epoch_race test_map test_bulk \
-            test_perfect test_index test_collide
+            test_perfect test_index test_collide test_kw
 BENCHES  := bench_compete test_speed bench_hybrid bench_swiss bench_map
 BINS     := $(TESTS) $(BENCHES)
 
@@ -89,6 +89,12 @@ test_index: test_index.c plumshash.h plumperfect.h plumindex.h
 # keys chosen by hash to flood a single cell with every key in the set.
 test_collide: test_collide.c plumshash.h plumperfect.h plumindex.h
 	$(CC) $(CFLAGS) -o $@ test_collide.c
+
+# The static keyword map. A tokenizer's keywords never change, so the
+# interesting checks are the keys a smarter map would refuse (uppercase,
+# digits, one byte) and the table admitting when it is full.
+test_kw: test_kw.c plumkw.h
+	$(CC) $(CFLAGS) -o $@ test_kw.c
 
 # The epoch boundary against concurrent readers: ASan is the test (the old
 # free-on-boundary reclaim aborts here, the reset-to-base reclaim cannot).
@@ -184,7 +190,7 @@ rudp-test: rudp-prereq
 rudp: examples/rudp/rudp.c plumshash.h
 	$(CC) $(CFLAGS) -std=gnu11 -I. -o examples/rudp/rudp examples/rudp/rudp.c
 
-# The gate itself: 18 binaries, one run each. The RUDP suite runs here via
+# The gate itself: 19 binaries, one run each. The RUDP suite runs here via
 # the rudp-test prerequisite, not a second time in this recipe.
 test: all rudp-test
 	$(call run_test,ASAN_OPTIONS=detect_leaks=0 ./test_sanitize)
@@ -209,6 +215,7 @@ test: all rudp-test
 	$(call run_test,./test_perfect,RESULTS)
 	$(call run_test,./test_index,RESULTS)
 	$(call run_test,./test_collide,RESULTS)
+	$(call run_test,./test_kw,RESULTS)
 
 # Benchmarks. `bench` writes the published min-of-7 tables to bench_results.txt
 # (gitignored) and then raw bandwidth from test_speed. Override the run count

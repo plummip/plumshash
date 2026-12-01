@@ -533,6 +533,66 @@ Both headers refuse to leave a broken table behind: a failed build
 half-built table that answers `NULL` for everything is a bug report, while one
 that dereferences a freed array is a crash in the caller's process.
 
+## plumkw.h — the static keyword map
+
+`plumkw.h` is the other lookup problem: a tokenizer holds 50–1000 keywords
+that never change and asks about every identifier it scans. `plummap.h` is
+built for the opposite case (keys arrive and leave out of an arena),
+`plumindex.h` for arbitrary keys with exact verification, and both pay for
+that generality — a hash, a table probe, then a `memcmp` against an arena
+pointer.
+
+```c
+plumkw m;
+plumkw_init(&m, 512);                       /* capacity is rounded up to 2^k */
+plumkw_add(&m, "return", 6, KW_RETURN);     /* 0 = ok, -2 = full, -3 = dup */
+const plumkw_slot *s = plumkw_get(&m, tok, len);
+int id = s ? s->id : 0;
+```
+
+A slot is 16 bytes — four to a cache line — and the probe reads one word of
+it per step:
+
+| field | width | what it does |
+|---|---|---|
+| `lenfp` | 32 | `(len << 8) \| top byte of the hash`. One compare covers the length *and* an 8-bit fingerprint, so a probe rejects 65535 of every 65536 slots it touches without touching the key |
+| `id` | 16 | the caller's id, `1..65535`. `0` means empty, which ends the probe chain — no separate occupancy byte |
+| `head` | 64 | the first `min(8, len)` bytes, little-endian. For an identifier of eight bytes or fewer this *is* the key, so a hit needs no second load and no `memcmp` |
+
+Keys longer than eight bytes keep a pointer in a second array, allocated
+lazily on the first such key so the common case never pays for it. `head` is
+assembled only once `lenfp` matches, so a miss never computes it.
+
+| 232 keywords, aarch64 | hit | miss | table |
+|---|---|---|---|
+| `plumkw.h` | 13.7 ns | 13.5 ns | 8 KiB |
+| `plummap.h` | 25.0 ns | 19.0 ns | 16 KiB |
+
+Both numbers move ±30% between runs on this device (thermal); the ratio is
+what repeats — 1.8× faster than `plummap.h` on hits, level with a good
+`fp`-per-slot table on hits and ~3 ns behind it on misses, where its second
+load (`id`, then `lenfp`) is one load more than a single-byte fingerprint.
+
+The design decisions that are not obvious:
+
+- **no Bloom filter in front.** Two bits per key saturate one 64-bit word at
+  about 30 keywords, which is the size a tokenizer actually has. Measured on
+  such a filter: it rejects 98% of absent keys at n=4, 50% at n=32, and 0% at
+  n=232, for four operations on every lookup. The `lenfp` word rejects at
+  1/65536 for the price of the load that was going to happen anyway.
+- **errors instead of silence.** The keyword maps this was measured against
+  drop the key after a fixed number of probes while still reporting a full
+  count, and one of them refuses every first byte below `'_'` — that is all
+  uppercase letters and all digits, so `Error` and `7seg` can never be
+  found. `plumkw_add` returns `PLUMKW_ERR_FULL`, `_DUP`, `_LEN` (over
+  16 MiB), `_ID` (`id == 0` is the empty marker) or `_ARG`, and the count is
+  only incremented for keys that were stored.
+- **length is part of the key.** `"if"` and `"ifx"` differ, an embedded NUL
+  is data, and a 300-byte identifier is legal; `test_kw` checks all three.
+- **rebuild per machine, never persist.** The little-endian packing of
+  `head` and the 8-byte reads in the hash make the table byte-order
+  dependent.
+
 ## examples/rudp — the protocol claims as tests
 
 `examples/rudp/` is a worked consumer of the hash on an unreliable wire: a
@@ -699,18 +759,15 @@ the pinning caveat above).
 
 ## Testing
 
-`make test` builds everything and runs the quality gate (15 binaries). Every
+`make test` builds everything and runs the quality gate (19 binaries). Every
 binary's exit status is checked, not just the line it prints, so a failing
-test fails the gate. The same two targets run in CI
-(`.github/workflows/gate.yml`, `make test` then `make mutate-map`) on push
-and pull request, on four jobs: x86-64 SSE2, x86-64 AVX2, arm64 NEON, and
-x86-64 under gcc. Each job names its instruction set (`MARCH=x86-64`,
-`MARCH=x86-64-v3`, `MARCH=armv8-a`) instead of leaving it to
-`-march=native`, because the AVX2 and NEON paths are otherwise compiled only
-when the machine doing the build happens to have them — and the developer
-machine is aarch64/NEON, so the x86 paths are never built here at all. The
-same knob works locally: `make MARCH=x86-64-v3 test` builds the AVX2 path
-on a machine that has no AVX2 (it will not run there, but it will compile).
+test fails the gate. Name the instruction set when you need a path the
+building machine does not have: `make MARCH=x86-64-v3 test` builds the AVX2
+path on a machine without AVX2 (it will not run there, but it will compile),
+`MARCH=x86-64` builds the SSE2 path, `MARCH=armv8-a` the NEON path. Left
+alone the build uses `-march=native`, which compiles only the paths the
+building machine happens to have — and the machine measuring this table is
+aarch64/NEON, so the x86 paths are never built here unless named.
 
 | Gate | What it checks |
 |------|----------------|
@@ -729,6 +786,7 @@ on a machine that has no AVX2 (it will not run there, but it will compile).
 | `test_perfect` | `plumperfect.h` at n = 0…8 (the empty/short tables), then the rank path at 1k/100k/1M: every key must map into `[0,n)`, the ranks must be a permutation (checked as a bitmap, not a sort), `plumperfect_index` and `plumperfect_index_hash` must agree, absence must still return a legal rank, and two builds over the same keys must produce the same ranks and the same bytes. Duplicate keys must return `ERR_DUPKEY` and the refused table must stay safe to query |
 | `test_index` | `plumindex.h`: every key returns its own value, absent keys are refused over a 4096-probe sample, a key one byte longer than a present one is refused (where a length-blind check passes), a `NULL` value is still a present key (`find` versus `get`), `set` cannot create a key, the same keys give the same ranks, duplicate keys are refused. This suite caught the failed-build path that left `n` set over a freed table — a `get` after `ERR_DUPKEY` dereferenced NULL |
 | `test_collide` | the index against key sets built to collide: 150 identical bytes plus six digits, 8-byte counters (one byte of entropy), six shared bytes of eight, and keys *selected by their hash* so that all of them land in cell 0 (1.2M scanned to collect 200k). Each must round-trip, be a permutation, and refuse absent keys in the same shape; a set that cannot be placed may fail, but it may never succeed and be wrong. The flood set is 15.78 var/mean and 29.7% promoted, and still builds |
+| `test_kw` | `plumkw.h`: every keyword class a scanner meets (uppercase, digit-first, single byte, leading underscore, `C++`, 23-byte) finds its id; 200k absent keys produce no hit; a key plus one byte is not the key; duplicates return `_DUP` and keep the original id; a table too small returns `_FULL` and the count only includes keys actually stored; 300-byte, embedded-NUL and empty keys round-trip; `id 0` and over-long lengths are refused before any read; two builds over the same keys produce identical slot bytes; loads from 8 to 2048 keys all find every key |
 | `test_bulk` | the bulk region (>384B), the one the other gates could not see: one flipped bit vs one flipped bit (bit `b` of word `w` versus bit `(b+41) mod 64` of word `w+7`) must never collide — 0 collisions required at 392/600/1024/4096B across three seeds; sparse keys (<=2 set bits) must all hash differently at 392/1024/4096B (the v1.2.0 header collapsed 4.9M of them onto 100,577 hashes); the last byte and the last word must affect the hash; 64 neighbouring lengths must all differ. Fails against the v1.2.0 header (7 failures) |
 
 `test_map` also has its own mutation gate — `make mutate-map` (or
