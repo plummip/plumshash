@@ -32,7 +32,6 @@ test_perfect
 test_index
 test_collide
 test_kw
-test_udp
 
 # ── Tooling ──────────────────────────────────────────────────────────────
 compile_commands.json
