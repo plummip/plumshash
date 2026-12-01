@@ -1,8 +1,9 @@
-/* test_bulk.c — the >384B region gate.
+/* test_bulk.c — the gate for keys over 384B.
  *
- * The rotr23 7-lane path that used to serve every length above 384B mixed
- * the data with rotations only, which is GF(2)-linear in the data. Two
- * consequences, both measured on this device before the path was removed:
+ * The hash has to stay nonlinear in the data at every length. A lane step
+ * built from rotations only (L = rotr23(L ^ v)) is GF(2)-linear, and a
+ * multiply applied after it cannot undo that. On such a kernel, measured on
+ * this device for every base key and every seed:
  *
  *   - two keys that differ in ONE flipped bit each (bit b of word w versus
  *     bit (b+41) mod 64 of word w+7) hashed the SAME, for every base key
@@ -11,12 +12,11 @@
  *     table holding keys over 384B (plummap.h allows 1MB keys);
  *   - the 4.9M keys of a 392B buffer with <=2 set bits mapped onto 100,577
  *     hashes (2.04%), the largest bucket holding 9,408 of them. The count
- *     was the same at 600B and 1024B: 7 lanes x 64 bit positions give only
- *     448 distinct columns, and C(449,2)+1 = 100,577 classes.
+ *     is the same at 600B and 1024B: 7 lanes x 64 bit positions give 448
+ *     distinct columns, and C(449,2)+1 = 100,577 classes.
  *
- * The repo's own gate could not see either: test_comb16 stops at 352B,
- * below the old 384B boundary. This test covers the region the gate
- * missed. It must fail against any linear bulk mix.
+ * test_comb16 stops at 352B, so nothing else in the gate reaches this
+ * region. Every check here must fail against a bulk mix that is linear.
  */
 #define PLUMSHASH_IMPLEMENTATION
 #include "plumshash.h"

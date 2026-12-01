@@ -1,3 +1,12 @@
+/*
+ * test_extensive.c — the statistics, over a wide matrix.
+ *
+ * Sanity, chi-squared buckets, avalanche per bit position, and a
+ * throughput spot check, run across many sizes and several seeds rather
+ * than one. Where test_quality asserts the SMHasher thresholds on a small
+ * fixed set, this sweeps the space and prints the numbers, so a drift that
+ * stays inside the thresholds still shows up.
+ */
 #define PLUMSHASH_IMPLEMENTATION
 #include "plumshash.h"
 #include <stdio.h>

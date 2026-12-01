@@ -1,41 +1,49 @@
 /*
- * plumperfect.h — a minimal perfect hash (key -> dense rank in [0,n)) built on
- * PlumsHash, with a capped displacement and an escape tag.
+ * plumperfect.h — a minimal perfect hash (key -> dense rank in [0,n)) on
+ * PlumsHash: a capped displacement, an escape tag, and a level stack for the
+ * tail.
  *
  *   #define PLUMPERFECT_IMPLEMENTATION
  *   #include "plumperfect.h"
  *
- * ── why it is shaped this way ────────────────────────────────────────────
- * The usual static MPHF (CHD/`hash, displace, compress`) pays for its tail:
- * a few cells need a displacement of 60+ and the field is sized for the worst
- * cell, so a table whose mean work is 2.7 probes still stores 7 bits per
- * displacement.  Measured on 1M keys at 4 keys/cell: 4.75 bits/key, of which
- * 1.75 is displacement.
+ * ── the problem ──────────────────────────────────────────────────────────
+ * A minimal perfect hash maps n known keys onto exactly n slots with no
+ * collisions and no unused slot. The classic construction (CHD: "hash,
+ * displace, compress") gives every cell a displacement d, walks d = 1, 2, ...
+ * until all of the cell's keys land on free slots, and stores d. The tail
+ * decides the field: a few cells need d of 60 or more, so the displacement
+ * array is sized for the worst cell — a table whose mean work is 2.7 probes
+ * still spends 7 bits per displacement. On 1M keys at 4 cells/place that is
+ * 4.75 bits/key, 1.75 of it displacement.
  *
- * This table caps the displacement at PLUMPERFECT_W bits and spends the top
- * code as an ESCAPE TAG:
+ * ── the shape this takes ─────────────────────────────────────────────────
+ * Cap the displacement at PLUMPERFECT_W bits and spend the top code as an
+ * ESCAPE TAG:
  *
  *      d == TAG  ->  this cell was promoted; its keys live in a level stack
  *
- * A promoted cell stores the tag and nothing else — no bits are set in the
- * main bitmap for it, so stage 1 is untouched and its rank accounting stays
- * exact.  The level stack (BBHash shape) then places those few keys: each
- * level sets the slots claimed by exactly one key and promotes the rest, so a
- * promoted key always finds its own slot unset at every earlier level and
- * lookup is "walk until the first set bit".  Per level the stack keeps e^-1 of
- * its input, so the tail decays geometrically and costs a handful of bits
- * only for the few percent that needed it.
+ * A promoted cell stores the tag and nothing else, and sets no bit in the
+ * main bitmap, so stage 1 keeps its exact rank accounting. The level stack
+ * (BBHash shape) then places those few keys: a level claims every slot that
+ * exactly one key of its input wants, sets it, and promotes the rest, so a
+ * promoted key always finds its own slot unset at every earlier level and a
+ * lookup is "walk until the first set bit". Each level keeps 1/e of its
+ * input, so the tail decays geometrically and costs a handful of bits only
+ * for the few percent that needed it.
  *
- * Measured (1M keys, `build/sun/sun_hybrid.c`):
- *   flat CHD, 7-bit displacements ................ 4.75 bits/key
- *   this, 6 keys/cell, 5-bit displacement ........ 3.93 bits/key  (2.0%
- *       promoted, 13 levels) — and 3.05 bits/key with the coarse rank
- *       table (PLUMPERFECT_RANK_BLOCK 8), which is what the knob is for.
+ *   1M keys, 6 per cell, W=7, m=1.35n .............. 3.39 bits/key
+ *       (4.3% promoted, 17 levels)
+ *   the same with PLUMPERFECT_RANK_BLOCK 8 ......... 2.74 bits/key
+ *       (0.65 bits/key cheaper, and one cache line of popcounts to walk)
  *
- * ── what it is not ──────────────────────────────────────────────────────
- * It is not a dictionary: it does not store keys.  Insert `pf_index()` values
- * into an array of your own to get key -> value; a key that was not inserted
- * hashes somewhere in [0,n) too, so verify with the keys you kept.
+ * The build is deterministic: m, the salt and every displacement come from
+ * the keys, so the same list builds the same table on every run.
+ *
+ * ── what it is not ───────────────────────────────────────────────────────
+ * It is not a dictionary: it does not store keys. Insert `plumperfect_index()`
+ * values into an array of your own to get key -> value; a key that was never
+ * inserted hashes somewhere in [0,n) too, so verify with the keys you kept
+ * (that is what plumindex.h is for, at a price it makes explicit).
  * It is not dynamic: one build, one free, no insert/delete.
  */
 #ifndef PLUMPERFECT_H
@@ -48,17 +56,18 @@
 
 /* Keys per cell.  Fewer cells -> a wider displacement and more promotion;
    more cells -> a bigger displacement table (PLUMPERFECT_W bits each).
-   The sweep in build/sun/sun_hybrid.c puts the floor around 5-6. */
+   The floor is 5-6: below 4 the field has to widen and the promotion rate
+   rises faster than the smaller table saves. */
 #ifndef PLUMPERFECT_CELLS
 #define PLUMPERFECT_CELLS 6
 #endif
 
 /* Displacement field width in bits; the top code is the escape tag, so a cell
    can store displacements 0 .. (2^W - 2).  W=3 keeps only d<7 and promotes
-   ~16% of keys; W=5 promotes ~2% at m >= 2n.  With a tighter m (below) the
-   cells are fuller and a cell needs more tries before it gives up, so W=7 is
-   where the total stops falling: 1.35n / 6 cells / W=7 is 3.39 bits/key, and
-   W=5 at the same m costs more in promotions than it saves in width. */
+   ~16% of keys; W=5 promotes ~2%.  A wider field buys fewer promotions at a
+   cost that is paid by EVERY cell, so the total has a floor: at 1.35n / 6
+   cells, W=7 is 3.39 bits/key and W=5 spends more in promotions than it
+   saves in width. */
 #ifndef PLUMPERFECT_W
 #define PLUMPERFECT_W 7
 #endif
@@ -97,7 +106,7 @@ enum {
 typedef struct {
     size_t m, placed, base;
     uint64_t salt, *bits;
-    uint32_t *rank;  /* 32 bits per RANK_BLOCK words: 1 bit/key at m=2n, RB=1 */
+    uint32_t *rank;  /* 32 bits per RANK_BLOCK words: 0.675 bit/key at m=1.35n, RB=1 */
 } plumperfect_level;
 
 typedef struct {
@@ -149,7 +158,9 @@ static inline uint64_t pf_rotl(uint64_t x, unsigned r) {
 }
 /* The stage-2 ladder must avalanche: a multiply on the difference is what
    carries low bits into the high bits, which a mulhi reduction does not do.
-   (build/sun/sun_tower.c: every pure power-of-PHI ladder stalls.) */
+   A pure power-of-PHI ladder cannot work at all — every PHI^k mod 2^64 is
+   odd, hence a unit, hence x -> x*PHI^k is a bijection and each level sees
+   the same collision relation as the last. */
 static inline uint64_t pf_mix(uint64_t x) {
     x += PLUMPERFECT_PHI;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;

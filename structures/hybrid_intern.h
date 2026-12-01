@@ -40,9 +40,11 @@
  *
  * Use:
  *   #define PLUMSHASH_IMPLEMENTATION
- *   #include "hybrid_intern.h"
+ *   #include "structures/hybrid_intern.h"
  *
- * Compile: -O3 -std=c11 -march=native -pthread
+ * Compile: -O3 -std=c11 -march=native. The pool needs no pthread: its write
+ * lock is a spinlock. A program that spawns threads against the pool adds
+ * -pthread for its own threads.
  */
 #pragma once
 
@@ -71,9 +73,9 @@
 /* ----------------------------------------------------------------------
  * VERSION
  * ---------------------------------------------------------------------- */
-/* hybrid_intern.h first shipped in PlumsHash v1.2.0. It carries its own
- * version because it evolves on its own schedule — plumshash.h's
- * PLUMSHASH_VERSION tracks the hash itself. */
+/* The pool carries its own version, separate from plumshash.h's
+ * PLUMSHASH_VERSION: it is a table on the hash rather than part of it, and
+ * the two evolve on different schedules. */
 #define HYBRID_INTERN_VERSION_MAJOR 2
 #define HYBRID_INTERN_VERSION_MINOR 0
 #define HYBRID_INTERN_VERSION_PATCH 0
@@ -149,10 +151,10 @@
  *
  * The handle names a LOCATION in the arena, not a slot in the table.
  * That is what makes a lookup ONE memory access: the read path never
- * touches the table. It also frees the table to be rebuilt or grown — a
- * rank-based handle pins its slot forever, which is why the pool's table
- * size used to be fixed when the pool was created. (A compiler's symbol
- * table grows; this one can now.)
+ * touches the table. It also frees the table to be rebuilt or grown, which
+ * a rank-based handle could never be: a rank pins its slot forever, so the
+ * table would have to be sized once, up front. (A compiler's symbol table
+ * grows; this one may.)
  *
  *   bit  63      magic (1)        1 for a valid handle; SF_NULL == 0
  *   bits 62..50  pool id (13)
@@ -161,9 +163,9 @@
  *   bits 29..20  chunk id (10)    bit 8 = the tier, bits 7..0 = the chunk
  *   bits 19..0   offset (20)      within the chunk (a chunk is <= 1 MB)
  *
- * The NaN box is gone: a 64-bit location handle needs every bit, and the
- * tier now comes from the chunk id. A handle is opaque and must not be
- * read as a float.
+ * Every bit is used, so a handle cannot also be a NaN-boxed double: it is
+ * opaque, and reading those bits as a float yields nothing meaningful. The
+ * tier is carried by bit 8 of the chunk id.
  * ---------------------------------------------------------------------- */
 #define IR_POOL_SH      50
 #define IR_EPOCH_SH     40
@@ -206,10 +208,10 @@ static inline uint64_t _handle_tier (SF_Handle h) {
  *
  * The critical sections here are short (a slot claim, a table rebuild), so
  * a futex round trip costs more than the work it protects: an uncontended
- * pthread mutex measured 16-30 ns on this device, a test-and-set 3-5 ns.
- * Under contention the lock spins and then yields, which keeps the
- * multi-threaded numbers ahead of the mutex baseline (measured: 4 threads,
- * 4.58 -> 14.79 M ops/s on the shared-set case) instead of behind it.
+ * pthread mutex costs 16-30 ns on an AArch64 phone against 3-5 ns for a
+ * test-and-set. Under contention the lock spins and then yields, which is
+ * what keeps it ahead of the mutex rather than behind it (4 threads on a
+ * shared set: 4.58 -> 14.79 M ops/s).
  *
  * Spinning also drops the pthread dependency from this header. */
 typedef struct { uint32_t flag; } IpLock;
@@ -439,8 +441,9 @@ static inline uint8_t _ip_tag(uint64_t h) {
  *   bits 20..40  the table slot that holds this string (21 bits)
  *   bits 41..63  the location generation (23 bits)
  *
- * The slot index lives HERE because the handle no longer names a slot:
- * without it an eviction could not remove the entry from the table. The
+ * The slot index lives HERE because the handle names an arena location, not
+ * a table slot: without it an eviction could not remove the entry from the
+ * table. The
  * prefix shares a cache line with the first bytes of the string, so a
  * lookup reads the length and the data from one line. */
 typedef struct { uint32_t lo; uint32_t hi; } IpPrefix;
@@ -835,8 +838,8 @@ static inline uint32_t _ctrl_deleted_mask(const uint8_t *c) {
  *
  * The match carries the SLOT WORD and the ARENA BASE, so the caller does
  * not load the slot a second time and does not chase the chunk pointer a
- * second time: the hit path used to do both, and each was a dependent
- * load in the tail of the probe. */
+ * second time. Both are dependent loads in the tail of the probe, and the
+ * probe is the whole cost. */
 typedef struct {
     uint32_t       slot;    /* the matching slot, or UINT32_MAX */
     uint64_t       word;    /* the slot word of the match */
@@ -1052,10 +1055,9 @@ static void _pool_maybe_resize(Pool *p) {
  * accounts for it).
  *
  * The caller HOLDS the pool lock, and every claim in the pool happens
- * under that lock, so this is a plain store: no compare-and-swap. The
- * CAS was needed while an insert could publish into a table without the
- * lock; that path is gone, and the CAS was one of the three atomic
- * read-modify-writes an insert used to pay for. */
+ * under that lock, so this is a plain store, not a compare-and-swap. A CAS
+ * would be a third atomic read-modify-write on the insert path, to protect
+ * against a publisher that cannot exist while the lock is held. */
 static inline int _pool_claim(const IpTable *t, uint32_t slot, int *was_deleted) {
     uint8_t c = t->ctrl[slot];
     if (c != IP_CTRL_EMPTY && c != IP_CTRL_DELETED) return 0;
@@ -1456,7 +1458,7 @@ static bool pool_copy(Pool *p, SF_Handle h, char *dst, uint32_t cap, uint32_t *l
  * scratch handles resolve to NULL afterward. Returns the number of scratch
  * entries cleared (0 means the caller had no live scratch at the boundary).
  *
- * CONCURRENCY — three separate guarantees, because they used to be confused:
+ * CONCURRENCY — three separate guarantees, each of which the API depends on:
  *
  *   writers   The reset holds the pool lock, and every T0 insert holds it
  *             for its reservation and its publish, so no scratch write can
@@ -1466,8 +1468,8 @@ static bool pool_copy(Pool *p, SF_Handle h, char *dst, uint32_t cap, uint32_t *l
  *   memory    Racing it cannot fault. T0's chunks stay mapped and the
  *             boundary only moves each bump back to 0, so a reader inside a
  *             lock-free probe reads whatever now occupies that offset
- *             instead of freed memory — which is what it used to read:
- *             `test_epoch_race.c` aborts on the old free-on-boundary code.
+ *             rather than freed memory. (`test_epoch_race.c` is what fails
+ *             if a boundary ever frees a chunk instead.)
  *
  *   identity  A handle minted before the boundary is rejected after it by
  *             the epoch field (10 bits) plus the cycle generation (8 bits

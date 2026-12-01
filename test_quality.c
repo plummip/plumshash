@@ -1,6 +1,8 @@
 /*
- * test_quality.c — SMHasher-grade quality checks for PlumsHash v1
- * Mirrors smhasher_plums.c checks/thresholds (audit report section 1).
+ * test_quality.c — SMHasher-grade quality checks for Plumshash
+ * The same checks and the same thresholds smhasher_plums.c applies, in a
+ * two-second standalone binary: sanity, avalanche, chi-squared, sparse
+ * keys, seed independence, appended zeroes, permutation.
  * Compile: clang -O3 -march=native -Wall -Wextra -o test_quality test_quality.c -lm
  */
 #define PLUMSHASH_IMPLEMENTATION

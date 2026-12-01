@@ -117,8 +117,8 @@ static uint32_t pkt_sum(const Packet *p) {
 }
 
 /* A length is wire data: it is validated against the buffer BEFORE it is
- * used to compute a range. The original hashed 12 + len over an 84-byte
- * packet, which for len = 65535 reads 64 KB past the struct. */
+ * used to compute a range. Hashing 12 + len over an 84-byte packet would
+ * read 64 KB past the struct at len = 65535. */
 static bool pkt_intact(const Packet *p) {
     if (p->hdr.len > RUDP_PAYLOAD) return false;
     return pkt_sum(p) == p->hdr.checksum;

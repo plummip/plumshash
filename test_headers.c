@@ -1,13 +1,13 @@
 /*
- * test_headers.c — the v1.2.0 integration path: ONE translation unit using
+ * test_headers.c — the integration path: ONE translation unit that uses
  * plumshash.h and hybrid_intern.h together.
  *
- * Regression this pins: plumshash.h's implementation block lives outside its
- * include guard, so a second include in the same TU used to re-emit every
- * static definition (20 redefinition errors). hybrid_intern.h includes
- * plumshash.h, so `#include "plumshash.h"` followed by
- * `#include "hybrid_intern.h"` — the natural way to use both — did not compile.
- * The implementation section now carries its own once-guard
+ * plumshash.h's implementation block lives outside its include guard, which
+ * is what lets a second include be harmless; without a once-guard it would
+ * re-emit every static definition (20 redefinition errors). hybrid_intern.h
+ * includes plumshash.h, so `#include "plumshash.h"` followed by
+ * `#include "hybrid_intern.h"` is the natural way to use both, and it has
+ * to compile. The implementation section carries that guard
  * (PLUMSHASH_IMPLEMENTATION_ONCE).
  *
  * Also checks the two version macros and that both APIs work in that TU.

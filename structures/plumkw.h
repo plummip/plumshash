@@ -6,9 +6,9 @@
  * arena: here the table is built once, is small enough to stay in L1, and
  * the whole cost of a lookup is one hash, one slot load and one compare.
  *
- * Measured at 232 keys (see test_kw.c): 21 ns per hit, and the fingerprint
- * and the length are checked in the same 32-bit word, so a miss costs one
- * cache line, not a memcmp.
+ * Measured at 232 keys (test_kw.c measures it): 21 ns per hit, and the
+ * length and the fingerprint arrive in the same 32-bit word, so a miss
+ * costs one cache line, not a memcmp.
  *
  *   plumkw m;
  *   if (plumkw_init(&m, 512)) return -1;
@@ -28,10 +28,10 @@
  *            chain without a separate occupied flag.
  *
  * Why not a 64-bit Bloom filter in front (as some keyword maps do): two
- * bits per key saturate one 64-bit word at ~30 keys. Measured on exactly
- * that design, it rejects 50% of absent keys at n=32 and 0% at n=232, for
- * four operations on every lookup. The lenfp word above rejects at 1/65536
- * for the same cost of one load, and the empty-slot check ends the chain.
+ * bits per key saturate one 64-bit word at ~30 keys, so the filter rejects
+ * half the absent keys at n=32 and none at n=232, for four operations on
+ * every lookup. The lenfp word above rejects at 1/65536 for the same cost
+ * of one load, and the empty-slot check ends the chain.
  *
  * Portability: the little-endian packing of `head` and the 8-byte reads in
  * the hash make this byte-order dependent by design (the compare must agree

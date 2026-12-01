@@ -2,9 +2,9 @@
  * bench_hybrid.c — throughput and latency benchmark for the hybrid_intern
  * string-intern pool.
  *
- * The hash itself is benchmarked by bench_compete.c / test_speed.c. This
- * file measures the POOL: the table probe, the arena copy, the mutex, and
- * the read path.
+ * The hash itself is benchmarked by bench_compete.c / bench_speed.c. This
+ * file measures the POOL: the table probe, the arena copy, the write lock,
+ * and the read path.
  *
  * The single-threaded and the multi-threaded measurements are kept strictly
  * apart, because they answer different questions:
@@ -15,9 +15,9 @@
  *                      when the table layout changes.
  *   multi-threaded   — aggregate throughput of T callers sharing ONE pool.
  *                      This is the number that moves when the insert path
- *                      stops serializing on the pool mutex.
+ *                      stops serializing on the pool's write lock.
  *
- * Mixing them in one figure hides both: a mutex change barely shows up in a
+ * Mixing them in one figure hides both: a lock change barely shows up in a
  * single-threaded run, and cache-locality work is invisible in a contended
  * one.
  *
@@ -438,7 +438,7 @@ static void bench_threads(uint32_t nthreads, uint32_t per_thread) {
 
 /* The same set interned by every thread: the dedup path. This is where the
  * lock-free probe matters — the string is already interned, so the lookup
- * never needs the mutex. */
+ * never needs the write lock. */
 static void bench_threads_shared(uint32_t nthreads, uint32_t per_thread) {
     uint32_t total = per_thread;
     char *strings = malloc((size_t)total * STR_BYTES);

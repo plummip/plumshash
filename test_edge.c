@@ -1,3 +1,12 @@
+/*
+ * test_edge.c — the keys a hash is most likely to get wrong.
+ *
+ * Lengths on both sides of every region boundary (0..1, 3/4, 16/17, 112/113,
+ * 384/385), all-zero and all-ones buffers, a single set bit walked across a
+ * long key, and the shortest key that contains a repetition. A hash that
+ * passes the statistical suites can still mishandle the exact length where
+ * one path hands over to the next, which is what this binary is for.
+ */
 #define PLUMSHASH_IMPLEMENTATION
 #include "plumshash.h"
 #include <stdio.h>

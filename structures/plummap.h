@@ -1,48 +1,69 @@
 /*
  * plummap.h — the key -> value table, on the same probe as the intern pool
  * =========================================================================
- * PlumsHash ships two table structures, and they answer two different
- * questions:
+ * PlumsHash ships five table structures, and each answers a different
+ * question:
  *
  *   hybrid_intern.h   "these bytes are THIS string"   string -> handle
- *                     one copy per distinct string, an 8-byte handle, a
- *                     location that can be resolved back to the bytes
- *                     zero-copy, T0/T1 lifetimes, djb-free reclamation.
+ *                     one copy per distinct string, an 8-byte handle that
+ *                     resolves back to the bytes zero-copy, T0/T1
+ *                     lifetimes, lock-free reads.
  *
  *   plummap.h (here)  "this key has THIS value"       key -> uint64
- *                     the caller brings a value, the map owns a copy of the
- *                     key, `get` returns the value. No handles, no tiers,
- *                     no epochs.
+ *                     the caller brings a value, the map owns a copy of
+ *                     the key, `get` returns the value. No handles, no
+ *                     tiers, no epochs, no lock.
+ *
+ *   plumperfect.h     "these n keys ARE these n ranks" key -> [0, n)
+ *                     built once from a key list: 3.4 bits/key, one
+ *                     multiply and one popcount, no comparison on the
+ *                     hit path.
+ *
+ *   plumindex.h       "this key has THIS value, in dense order"
+ *                     plumperfect plus the one word per rank that rejects
+ *                     absent keys. The read-mostly shape of what this map
+ *                     is for the mutable case.
+ *
+ *   plumkw.h          "this WORD has id K"            keyword -> small id
+ *                     a few hundred keys that never change and fit in L1:
+ *                     one probe, 16 bytes a slot.
  *
  * The intern pool is not a map and must not be pressed into being one: it
  * dedups by content and hands back an identity, so attaching a value means
- * a side table anyway, and it pays for epochs, tiers and a lock that a
- * single-threaded map does not need. What the two DO share is the probe —
- * the ctrl byte per slot, one vector compare per probe group, the tag from
- * the top of the hash — because that is the part that took the measuring.
+ * a side table anyway, and it pays for epochs, tiers and a lock that a map
+ * owned by one caller does not need. What all five share is the probe — a
+ * ctrl byte per slot, one vector compare per group, the fingerprint from
+ * the top of the hash — because that part is worth getting right once.
  *
  * DESIGN
- *   probe       open addressing, group-at-a-time (8/16/32 ctrl bytes per
- *               vector load), linear scan within a group, tombstone reuse
- *               on the insert path only.
- *   slot        16 bytes: { uint32 key_loc; uint32 key_len; uint64 value }.
+ *   probe       open addressing, group-at-a-time (16 or 32 ctrl bytes per
+ *               vector load), linear scan within a group, tombstones
+ *               reused on the insert path only.
+ *   slot        16 bytes: { uint32 key_loc; uint32 key_lf; uint64 value }.
  *               `key_loc` packs the arena chunk (8 bits) and the offset in
- *               it (20 bits), the same scheme as a pool slot, so a key may
- *               be 1 MB and the slot stays two cache-line-halves wide.
+ *               it (20 bits), as a pool slot does, so a key may be 1 MB
+ *               and the slot stays two cache-line halves wide. `key_lf`
+ *               holds the length in its low 20 bits and a 12-bit
+ *               fingerprint above it, so length and tag arrive in the load
+ *               that finds the slot.
+ *   home        bucket = mulhi(h rotated 32, M), never mulhi(h, M): mulhi
+ *               reads the TOP bits and the tag is the top 7, so an
+ *               unrotated home would file every key of a group under that
+ *               group's own tag and the tag would stop rejecting anything.
  *   keys        COPIED into a map-owned bump arena on insert of a new key,
  *               and never copied again — updating a key's value costs one
  *               probe and one store. Case-sensitive byte strings; `\0` is
  *               not special and a key may be empty.
  *   values      uint64. Anything that fits: an int, a pointer (cast
  *               through uintptr_t), a packed tag.
- *   load        3/4 of slots; a grow rehashes live entries into 2M and
- *               drops every tombstone on the way.
+ *   load        m = ceil(keys * 8/5) slots, so 0.625; a grow rehashes the
+ *               live entries into twice the slot count and drops every
+ *               tombstone on the way.
  *   threads     NONE. Writers must be serialized by the caller and reads
- *               must not overlap writes. This is deliberate: the intern
- *               pool needs its lock because interning is the shared-data
- *               path; a map's callers usually own their map. Add a lock at
- *               the call site (or wrap the few calls that need it) rather
- *               than pay for one on every get.
+ *               must not overlap writes. This is deliberate: a map is
+ *               usually owned by one caller, so a lock would be paid for on
+ *               every get to protect a table that only one thread touches.
+ *               Add a lock at the call site where a map really is shared.
  *   reclamation the key arena is retained until destroy. A grow reallocates
  *               the TABLE and frees the old one, and that is safe because
  *               the table is not the memory keys live in: an entry's key
@@ -313,19 +334,19 @@ static inline uint32_t _pl_mulhi(uint64_t h, uint32_t m) {
     return (uint32_t)(((unsigned __int128)h * (uint64_t)m) >> 64);
 }
 
-/* NOTE the rotation: _pl_mulhi(h, M) takes its bits from the TOP of h, and
- * the tag above (_pl_tag) is the top 7 bits, so the bucket and the tag would
- * be the same bits — every key in a group would also match the group's tag,
- * and the tag check would stop rejecting anything. Rotating first puts the
- * bucket in the middle bits and keeps it independent of the fingerprint.
- * Measured cost of getting that wrong: put 1.9x, miss 1.6x vs the Swiss
- * baseline, where a plain mulhi was used. */
+/* The rotation is load-bearing: _pl_mulhi(h, M) takes its bits from the TOP
+ * of h, and _pl_tag() is the top 7 bits, so the bucket and the tag would be
+ * the same bits — every key in a group would also carry the group's tag and
+ * the tag check would stop rejecting anything. Rotating first puts the
+ * bucket in the middle bits and keeps it independent of the fingerprint. */
 static inline uint32_t _pl_home(uint64_t h, uint32_t m) {
     return _pl_mulhi((h << 32) | (h >> 32), m);
 }
 
-/* Slots to allocate for `keys` live entries at a 3/4 load, rounded up to a
- * whole group. */
+/* Slots to allocate for `keys` live entries at 8/5 (0.625 load), rounded up
+ * to a whole group. The ratio is exact rather than a power of two: m/n is
+ * the bitmap's cost, so rounding 1M keys up to 2M slots would spend 2 bits
+ * per key where 1.6 is enough. */
 static inline uint32_t _pl_cap_for(uint64_t keys) {
     uint64_t want = keys * PL_TABLE_SLACK_NUM / PL_TABLE_SLACK_DEN;
     uint64_t m = (want + PL_GROUP - 1u) / PL_GROUP * PL_GROUP;

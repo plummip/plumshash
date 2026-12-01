@@ -1,4 +1,17 @@
-/* test_comb16.c — exact SMHasher "Combination 16-bytes [0-1]" reproduction */
+/*
+ * test_comb16.c — SMHasher's "Combination 16-bytes [0-1]" test, reproduced.
+ *
+ * The test asks that keys built from all combinations of a small set of
+ * bit patterns stay distinct: for every block size 16..352 and every
+ * placement of up to two set bits, no two keys may share a hash. It is the
+ * cheapest way to catch a hash whose mixing is linear in the data — a
+ * linear kernel keeps its key space inside a small subspace, so keys a few
+ * bits apart collapse onto one hash and a table built from them degenerates
+ * into one bucket.
+ *
+ * Every row must print maxgroup=1; the gate checks that there are 66 data
+ * rows (3 variants x 22 sizes) and that not one of them groups keys.
+ */
 #define PLUMSHASH_IMPLEMENTATION
 #include "plumshash.h"
 #define RAPIDHASH_IMPLEMENTATION

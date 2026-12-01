@@ -1,26 +1,26 @@
 /* test_epoch_race.c — the epoch boundary against concurrent lock-free reads,
  * and the identity of a scratch handle across it.
  *
- * Two bugs are pinned here.
+ * Two properties are pinned here, each with a failure it must produce.
  *
- * 1. `hybrid_epoch_end()` used to FREE the T0 arena's chunks while other
- *    threads were inside `hybrid_str()` / `hybrid_intern_scratch()`, which
- *    take no lock. A reader that loaded a slot just before the boundary
- *    dereferenced memory the writer had already returned to the allocator:
- *    a use-after-free no seqlock can prevent, because the writer's critical
+ * 1. The boundary must never free memory a reader can still name. Readers
+ *    run inside `hybrid_str()` / `hybrid_intern_scratch()`, which take no
+ *    lock, so a boundary that FREED a T0 chunk would leave a reader that
+ *    loaded a slot just before it dereferencing returned memory — a
+ *    use-after-free no seqlock can prevent, because the writer's critical
  *    section ends before the reader dereferences the pointer the resolve
- *    returned. Fixed by the reclaim model — the boundary resets each
- *    chunk's bump to 0 and keeps the memory — so the only thing that changes
- *    under a reader is which bytes live there. With the old code ASan
- *    aborts within a few boundaries; with the fix this runs to completion.
+ *    returned. The reclaim model is what makes this sound: the boundary
+ *    resets each chunk's bump to 0 and keeps the memory, so the only thing
+ *    that changes under a reader is which bytes live there. ASan aborts
+ *    within a few boundaries if a chunk is ever freed.
  *
- * 2. The epoch is carried in a 10-bit handle field, and the boundary used to
- *    mask its counter to 12 bits. Past the 1024th boundary the two disagreed
- *    for good: every freshly minted scratch handle failed its own epoch
- *    check, so the scratch tier silently stopped resolving. `test_wrap()`
- *    crosses that line; the fix is a monotonic counter masked only where it
- *    is stored, plus the cycle generation that keeps identities exact past
- *    the wrap.
+ * 2. Handle identity must survive the wrap. The epoch is a 10-bit handle
+ *    field, so a boundary counter masked wider than that disagrees with it
+ *    past 1024 boundaries: every freshly minted scratch handle then fails
+ *    its own epoch check and the scratch tier silently stops resolving.
+ *    `test_wrap()` crosses that line; the counter is monotonic and masked
+ *    only where it is stored, and a cycle generation keeps identities exact
+ *    past the wrap.
  *
  * The identity rule the read side now promises is `hybrid_copy()`: a caller
  * gets the exact bytes that were interned or a 0, never another string's

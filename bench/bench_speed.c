@@ -1,12 +1,13 @@
 /*
- * test_speed.c — bandwidth benchmark for PlumsHash
+ * bench_speed.c — bandwidth benchmark for Plumshash
  *
- * Measures throughput (GB/s, B/s) and latency (ns/hash) for key
- * sizes 4B through 4KB.  Uses clock_gettime() for nanosecond
- * wall‑clock timing.  Inline asm barriers prevent DCE.
+ * Measures throughput (GB/s) and latency (ns/hash) for key sizes 4B
+ * through 4KB, with clock_gettime() and inline-asm barriers so nothing is
+ * optimized away. This is the raw-hash number; bench_compete is where the
+ * same sizes are compared against other hashes.
  *
- * Compile: clang -O3 -march=native -Wall -Wextra -o test_speed test_speed.c
- * Run:      ./test_speed
+ * Compile: clang -O3 -march=native -Wall -Wextra -o bench_speed bench/bench_speed.c
+ * Run:      ./bench_speed
  */
 #define PLUMSHASH_IMPLEMENTATION
 #include "plumshash.h"

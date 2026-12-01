@@ -3,17 +3,19 @@
 Fast 64-bit non-cryptographic hash. Single-file C, header-only, zero
 dependencies, MPL-2.0.
 
-- **Fast** — 5 empirically-selected paths; best-in-class latency to ~256B,
-  dominates throughput at 2KB+ (see [Benchmarks](#benchmarks-vs-the-field))
+- **Fast** — four length regions, each the fastest of the candidates at its
+  sizes; best-in-class latency to ~256B, dominates throughput at 2KB+ (see
+  [Benchmarks](#benchmarks-vs-the-field))
 - **Clean** — one function, one header, unaligned-safe, works on any length
   including 0, no globals, no allocation, no platform-specific code
 - **Verified** — SMHasher full battery (all 15 groups) + standalone quality
   gates (see [Testing](#testing))
-- **Ships with** — two table structures on the same hash, in `structures/`:
-  `hybrid_intern.h`, a string-intern pool (lock-free reads, zero-copy
-  `str()`, stable + epoch-scratch tiers), and `plummap.h`, a key → value map
-  (see [structures/hybrid_intern.h](#structureshybrid_internh--string-interning-on-plumshash) and
-  [structures/plummap.h](#structuresplummaph--the-key--value-table))
+- **Ships with five table structures** on the hash, in `structures/`:
+  an intern pool ([`hybrid_intern.h`](#structureshybrid_internh--string-interning-on-plumshash)),
+  a key → value map ([`plummap.h`](#structuresplummaph--the-key--value-table)),
+  a minimal perfect hash ([`plumperfect.h`](#structuresplumperfecth--the-perfect-hash-and-plumindexh-on-top-of-it)),
+  an exact index on it ([`plumindex.h`](#structuresplumindexh--the-index)),
+  and a static keyword map ([`plumkw.h`](#structuresplumkwh--the-static-keyword-map))
 
   Repo layout: `plumshash.h` at the root, every table
   structure in `structures/`, every benchmark in `bench/`.
@@ -62,9 +64,8 @@ cryptographic — do not use for passwords, signatures, or MACs.
 
 Version macros are defined in the header:
 `PLUMSHASH_VERSION_MAJOR` / `_MINOR` / `_PATCH` and `PLUMSHASH_VERSION`
-(`"1.3.0"`). `hybrid_intern.h` carries the same macro shape
-(`HYBRID_INTERN_VERSION*`, currently `"2.0.0"` — it first shipped in
-PlumsHash v1.2.0).
+(`"1.3.0"`). `structures/hybrid_intern.h` carries the same macro shape
+(`HYBRID_INTERN_VERSION*`, `"2.0.0"`).
 
 ## Design (4 regions)
 
@@ -76,7 +77,7 @@ the benchmark hardware (AArch64 Snapdragon, clang -O3 -march=native):
 | <= 3 | xxh3-style tiny | single-width mul, 2-mul chain, no seed premix |
 | 4-16 | rapidhash-style mum tiny | 3-mul mum chain; passes the strict SMHasher BIC on 11-byte keys (the xxh3-style 9-16B fold fails it) |
 | 17-112 | xxh3-style mid | independent mix16B pairs (ILP); wins 20-45% latency over serial mum chains |
-| > 112 | mum 3-lane | wyhash >16B structure, 48B blocks, 3 parallel lanes. Since v1.4.0 this covers EVERY length above 112B: the rotr23 7-lane path that used to take over at 385B is removed — it mixed the data with rotations only, which is GF(2)-linear (see below) |
+| > 112 | mum 3-lane | wyhash >16B structure, 48B blocks, 3 parallel lanes, one multiply per 16B — nonlinear in the data, which is what the range needs (see below) |
 
 Provenance: the <=112B paths mirror xxh3's short-key functions
 (BSD-2-Clause, Yann Collet) and rapidhash's tiny mum path (MIT, Nicoshev);
@@ -85,56 +86,51 @@ Wang Yi). All constants are plumshash-family. The xxh3-derived mid path
 inherits xxh3's documented seed-dependent multicollision property
 (17-112B, multiplication by zero).
 
-### The bulk region: why the rotr23 path is gone (v1.4.0)
+### The bulk region: one mum path above 112B
 
-The `>384B` path used to be a plumshash fast-path port — a rotr23 7-lane
-kernel (168B unroll) whose lane step was `L = rotr23(L ^ v)`: rotations
-only, so **linear in the data over GF(2)**. The mum per lane ran *after*
-the linear kernel, so it could not undo the linearity. The consequence,
-measured on this device for every base key and every seed:
+A lane mix built from rotations alone is **linear in the data over GF(2)**:
+`L = rotr23(L ^ v)` carries no multiply, so the linear kernel spans a small
+subspace and keys inside it collide. Measured on this device for every base
+key and every seed, on a 7-lane rotation kernel of that shape:
 
-- two keys that differ in ONE flipped bit each — bit `b` of word `w` versus
-  bit `(b+41) mod 64` of word `w+7` — hashed the **same**: 40320/40320
-  pairs at 392B, 65280/65280 at 600B, 116160/116160 at 1024B;
-- the 4.9M keys of a 392B buffer with <=2 set bits mapped onto **100,577**
-  hashes (2.04%), the largest bucket holding 9,408 of them. The count was
-  the same at 600B and 1024B: 7 lanes x 64 bit positions give only 448
-  distinct columns, and C(449,2)+1 = 100,577 classes.
+- two keys that differ in ONE flipped bit each — bit `b` of word `w` against
+  bit `(b+41) mod 64` of word `w+7` — hash the **same**: 40320/40320 pairs
+  at 392B, 65280/65280 at 600B, 116160/116160 at 1024B;
+- the 4.9M keys of a 392B buffer with <=2 set bits land on **100,577**
+  hashes (2.04%), the largest bucket holding 9,408 of them. The count is the
+  same at 600B and 1024B: 7 lanes x 64 bit positions give 448 distinct
+  columns, and C(449,2)+1 = 100,577 classes.
 
-That is a hash-flooding primitive for any table holding keys over 384B
-(`plummap.h` allows 1MB keys), and the repo's own gate could not see it:
-`test_comb16` stops at 352B, below the old 384B boundary. `test_bulk`
-(now in the gate) covers the region the old gate missed — it fails
-against the v1.2.0 header (7 failures) and passes against this one.
+That is a hash-flooding primitive for any table holding keys that long
+(`plummap.h` allows 1MB keys). A multiply applied *after* a linear kernel
+cannot undo the linearity, and patching the lane step with a position-keyed
+32x32 multiply per word costs 2.2-3.4x on long keys. So above 112B the whole
+range is one path: the wyhash-structure mum kernel, 48B blocks and 3
+parallel lanes, nonlinear by construction at one multiply per 16B. It also
+drops the rotation kernel's fixed per-call cost (7-lane init, 7-mum
+delinearization, compression tree, 4-round finalizer).
 
-The fix is not to patch the lane step but to hand the whole range to the
-mum path, which is nonlinear by construction (one multiply per 16B). It is
-also **faster** than the rot path was, because the rot path paid a fixed
-per-call cost (7-lane init + 7-mum delinearization + compression tree +
-4-round finalizer) that the mum path does not have. Measured here
-(interleaved, min-of-10, same buffers):
+Both kernels were built and measured (interleaved, min-of-10, same buffers):
 
-| len | v1.2.0 rot | v1.4.0 mum | ratio |
-|-----|-----------|-----------|-------|
-| 392B | 41.3 ns | 38.2 ns | 0.93x (faster than before) |
+| len | rotation kernel | mum 3-lane | ratio |
+|-----|-----------------|------------|-------|
+| 392B | 41.3 ns | 38.2 ns | 0.93x (mum faster) |
 | 512B | 45.7 ns | 48.6 ns | 1.06x |
 | 1KB | 69.5 ns | 91.0 ns | 1.31x |
 | 4KB | 208 ns | 356 ns | 1.71x |
 | 64KB | 2985 ns | 5562 ns | 1.86x |
 | 1MB | 47389 ns | 88945 ns | 1.88x |
 
-What is given up: the rot path sustained ~22GB/s on long keys here, the
-mum path ~11.8GB/s. The alternative — keeping rot and making its lane
-step nonlinear with a position-keyed 32x32 multiply per word — fixes the
-collapse too, but costs 2.2x-3.4x on long keys, so widening the mum region
-is the better trade.
+What that trades away is throughput on keys over ~512B: the rotation kernel
+sustains ~22 GB/s here against ~11.8 GB/s for the mum path. Above 112B the
+hash is nonlinear everywhere, which is the property a table actually needs.
 
 Boundary tuning (min-of-15, variants rotated per rep, core-pinned) is
-unaffected by this change; only the region above 384B moved.
+unaffected; only the range above 112B is one path rather than two.
 
 ## structures/hybrid_intern.h — string interning on PlumsHash
 
-The second header in the repo: an intern pool keyed by the same hash, built
+An intern pool keyed by the same hash, in `structures/hybrid_intern.h`, built
 around two tiers of **storage** and two tiers of **lifetime**.
 
 | Tier | Call | Lifetime |
@@ -155,7 +151,7 @@ chunk | offset}` (`SF_Handle`, `SF_NULL`) — that names a spot in the arena, no
 a slot in the table. A lookup therefore touches the arena only: the table is
 never read, and a lookup is one memory access. An evicted, epoch-cleared, or
 wrong-pool handle resolves to `NULL` — never to torn data. A handle is
-opaque: do not read it as a float (it is not NaN-boxed any more).
+opaque: do not read it as a float (it is not NaN-boxed).
 
 ### API
 
@@ -183,9 +179,9 @@ opaque: do not read it as a float (it is not NaN-boxed any more).
   20 bits and is relative to the chunk, so the usable maximum is
   **1 MB - 8** (the 8-byte arena prefix). Longer strings, and null pointers
   with a non-zero length, are rejected with `SF_NULL`. The cap applies to the
-  FIRST chunk too: it used to be sized from the pool's entry-count hint
-  (3.2 MB for a 100k-entry pool), which overflowed the 20-bit offset and made
-  every handle past the 1 MB mark resolve to the WRONG string.
+  FIRST chunk too: sizing it from the pool's entry-count hint (3.2 MB for a
+  100k-entry pool) would overflow the 20-bit offset, and every handle past the
+  1 MB mark would resolve to the wrong string.
 - The size hints passed to `hybrid_create()` are bounded by
   `HYBRID_INTERN_MAX_ENTRIES` (1M entries per pool). A larger hint returns
   `NULL` instead of sizing a table from an overflowed product.
@@ -201,9 +197,9 @@ opaque: do not read it as a float (it is not NaN-boxed any more).
 - Handle identity is exact for 1024 × 256 epoch boundaries: the epoch is 10
   bits in the handle and the wrap is carried by an 8-bit cycle generation
   stamped into the entry (`_pool_gen`). Past that, an old handle can alias a
-  live one — a documented bound rather than a silent reset, which is what a
-  12-bit counter compared against a 10-bit field used to give after 1024
-  boundaries (every newly minted scratch handle failed its own check).
+  live one — a documented bound rather than a silent reset, which is what an
+  unmasked or too-wide counter gives: after 1024 boundaries every newly
+  minted scratch handle fails its own check.
 - An insert reserves its arena range **outside** the pool lock — that is what
   lets the string copy scale — and hands the range back with a
   compare-exchange when the string turns out to have been interned while it
@@ -278,8 +274,8 @@ that must run on a plain (non-ASan) build: 8 threads intern 480k disjoint
 strings into a pool whose first chunk is deliberately small, so the arena's
 chunk boundary is crossed under contention; every handle is then resolved and
 its bytes recomputed. It is the regression test for the insert path taking
-any part of the arena's chunk bookkeeping outside the lock (see §4.5 of the
-spec) — ASan serialises timing and hides that window. See [Testing](#testing).
+any part of the arena's chunk bookkeeping outside the lock — ASan
+serialises timing and hides that window. See [Testing](#testing).
 
 ### Intern pool vs a Swiss table
 
@@ -304,10 +300,6 @@ absolute ns across cores or across device states, only the in-process ratio:
 | intern (lookup, by name) | 13.5 ns | 12.5 ns | 1.05 — the Swiss table is ahead |
 | resolve a handle to its bytes | **1.6 ns** | 12.5 ns | 0.13 — the pool is 8x faster |
 
-Before this work the same three rows measured 30.6 ns (1.08x), 14.6 ns (1.16x)
-and 1.6 ns: the insert went from slower than the Swiss table to faster than
-it, and the by-name lookup closed about half of its gap.
-
 At 200k entries — past the cache cliff, where the pool's 3x smaller slot array
 (8 B/slot against the Swiss table's 24) starts to pay — the by-name lookup is
 **22% faster** than the Swiss table (15.2 ns against 20.7 ns, ratio 0.78),
@@ -329,7 +321,7 @@ Bench: `bench_hybrid` (`make bench`) measures the pool itself, not the hash.
 The single-threaded and the multi-threaded sections are kept apart on purpose —
 the first is per-operation latency for one caller (insert path, dedup path,
 lock-free read path), the second is aggregate throughput for T callers sharing
-one pool (the pool mutex's cost). A mutex change barely shows up in a
+one pool (the cost of the pool's write lock). A lock change barely shows up in a
 single-threaded run, and cache-locality work is invisible in a contended one.
 `./bench_hybrid st` and `./bench_hybrid mt` run one section at a time; each
 case prints one machine-readable `bench section=… case=… ns=… ops_s=…` line.
@@ -347,7 +339,7 @@ the delta is the contract, not a different cache behaviour.
 The pool cannot be a map. It answers "these bytes are THIS string" — an
 identity, deduped, resolvable back to the bytes, with epochs and tiers — and
 attaching a value to that identity needs a side table, a lock and a lifetime
-policy that a plain map does not want. `plummap.h` is the second table
+policy that a plain map does not want. `structures/plummap.h` is another table
 structure: the same probe (one ctrl byte per slot, a vector compare per probe
 group, the tag from the top of the hash, tombstones reused on the insert path
 only), pointed at a different question.
@@ -357,7 +349,7 @@ only), pointed at a different question.
 #include "plumshash.h"
 #include "structures/plummap.h"
 
-PlMap *m = pl_map_new(1024);              /* expected size; grows at 3/4 */
+PlMap *m = pl_map_new(1024);              /* expected size; 8/5 slack */
 pl_map_put(m, "cid", 3, 42, NULL);        /* keys are bytes, may contain NUL */
 uint64_t v;
 if (pl_map_get(m, "cid", 3, &v)) { /* v == 42 */ }
@@ -382,9 +374,9 @@ pl_map_free(m);
 
 Keys are copied into a bump arena the map owns; a grow re-places the *slots*
 and never the keys, because a slot names its key by arena coordinate rather
-than by pointer. The arena keeps its chunks until destroy — the pool learned
-that the hard way (see the epoch-boundary commit), and the map has no reason
-to relearn it.
+than by pointer. The arena keeps its chunks until destroy: freeing one
+under a slot that still names it would turn a grow into a use-after-free, so
+the table is replaced and the bytes are not.
 
 `make bench_map` runs it against a Swiss-style key → value map in the same
 process: same hash, same probe, 32-byte slots against plummap's 16. 100k
@@ -401,19 +393,20 @@ repetitions:
 The miss column is the interesting one: a 16-byte slot with only a tag has to
 follow the arena pointer before it can reject a candidate, while the 32-byte
 slot compares a stored 64-bit hash in place. Sharing one word between the
-length (20 bits) and a 12-bit fingerprint closed most of that gap — without it
-the miss ratio was 1.41 — and the remaining difference is the price of the
-half-size slot, which is what makes the hit path win. Recorded as measured,
-not tuned until it looks good: the next change has to beat these numbers.
+length (20 bits) and a 12-bit fingerprint is what closes most of that gap; the
+remaining difference is the price of the half-size slot, which is what makes
+the hit path win.
 
-Two more things were measured rather than assumed. First, `M` is no longer a
-mask: a slot is found with `mulhi(h, M)`, so a table of 1M keys allocates 1.6M
-slots (25.6 MB) instead of the next power of two (2.1M slots, 33.6 MB), and the
-padding a mask forces is gone at every size that is not 2^n. The bucket is
-computed from the *rotated* hash, because `_pl_tag` is the top 7 bits and a
-plain `mulhi` takes its own bits from the top — bucket and tag became the same
-bits and the tag stopped rejecting anything; measured cost of that bug: put
-1.9x, miss 1.6x against the baseline.
+Two sizing decisions are worth stating because they are not obvious. First,
+`M` is not a mask: a slot is found with `mulhi(h, M)`, so a table of 1M keys
+allocates 1.6M slots (25.6 MB) instead of the next power of two (2.1M slots,
+33.6 MB), and the padding a mask forces is gone at every size that is not
+2^n — and the bitmap of a perfect hash wants exactly that freedom. The bucket
+is computed from the *rotated* hash, because `_pl_tag` is the top 7 bits and a
+plain `mulhi` takes its own bits from the top: bucket and tag would be the
+same bits, every key of a group would carry that group's tag, and the tag
+would stop rejecting anything (put 1.9x and miss 1.6x against the rotated
+form).
 
 Second, `pl_map_get_batch` hashes `PL_MAP_BATCH` (8) keys, prefetches the ctrl
 group each one lands in, and only then resolves them, so 8 independent DRAM
@@ -453,26 +446,25 @@ path already uses, so a key that has been hashed is never hashed twice.
 
 | n=1M | bits/key | promoted | levels | lookup |
 |---|---|---|---|---|
-| default: `m=1.35n`, `W=7`, 6 cells/key, rank block 1 | **3.39** | 4.3% | 17 | ~23 ns |
-| `-DPLUMPERFECT_RANK_BLOCK=8` | **2.74** | 4.3% | 17 | ~55 ns |
-| `-DPLUMPERFECT_M_NUM=200 -DPLUMPERFECT_W=5` (what it cost before) | 3.93 | 1.3% | 14 | ~21 ns |
-| `-DPLUMPERFECT_W=2 -DPLUMPERFECT_CELLS=2` | 4.64 | 37.5% | 20 | ~40 ns |
+| default: `m=1.35n`, `W=7`, 6 cells/key, rank block 1 | **3.39** | 4.3% | 17 | 28.5 ns |
+| `-DPLUMPERFECT_RANK_BLOCK=8` | **2.74** | 4.3% | 17 | 49.2 ns |
+| `-DPLUMPERFECT_M_NUM=200 -DPLUMPERFECT_W=5` (roomier cells) | 3.93 | 1.3% | 14 | ~21 ns |
+| `-DPLUMPERFECT_W=2 -DPLUMPERFECT_CELLS=2` (stress test) | 4.64 | 37.5% | 20 | ~40 ns |
 
 Where the bits go, and which knob moves them: `m/n` is the bitmap (1.35 of
 3.39), `32/(64·rank_block)` is the rank index (0.68 at block 1, 0.08 at 8), and
-`W/6` is the displacement (1.17). Two of the three were a round number until
-this was measured. `m` used to be the next power of two at or above 2n, which
-rounds 1.0×–2.0× (1.33× on average) and threw away up to 0.9 bits/key; the slot
-reduction is a mulhi now, so `m` is exact and the ratio itself is tunable.
-Below 1.35n the cells fill up faster than the bitmap shrinks and promotions
-cost back what the bitmap saved. The rank block is a straight trade of memory
+`W/6` is the displacement (1.17). All three are chosen, not rounded: `m` is
+exact because the slot reduction is a mulhi rather than a mask, so the ratio
+itself is tunable — a power of two would round 1.0×–2.0× (1.33× on average)
+and throw away up to 0.9 bits/key. Below 1.35n the cells fill up faster than
+the bitmap shrinks and promotions cost back what the bitmap saved. The rank block is a straight trade of memory
 for popcounts: 8 puts the whole rank window inside one 64-byte line and is
 worth 0.65 bits/key here, but this device charges ~5 ns per extra word scanned.
 
 Building at 1.35n is the slow part — 200 ns/key against 79 at 2n, because
 fuller cells need more displacement tries before they give up.
 
-The third row is a stress test, not a configuration: at `W=2` only two of
+The last row is a stress test, not a configuration: at `W=2` only two of
 three displacements fit and a third of the keys have to leave stage 1, which
 is the cheapest possible exercise of the escape path. The escape path is why
 the displacement is capped at all — the top code of the field is a tag, a
@@ -486,7 +478,7 @@ the median cell and buys a bounded build: a cell that cannot be placed after
 distinct ranks. Same-key-and-length pairs collide by definition, so the
 contract is "distinct bytes, distinct hashes" — same as everywhere else here.
 
-### Two designs that were built, measured, and rejected
+### Two designs that do not work, and why
 
 **A tower of φ powers.** φ^k is a unit mod 2^64, so `x ↦ x·φ^k` is a
 bijection and the collision relation on the low bits is *identical* on every
@@ -521,8 +513,8 @@ if (plumindex_find(&ix, key, keylen, &rank)) { /* present, rank known */ }
 
 | n=1M | hash | whole index | get |
 |---|---|---|---|
-| hash-only (8 B hash per rank) | 3.39 bits/key | 16.4 B/key | 76 ns |
-| exact (key pointer + length per rank) | 3.39 bits/key | 24.4 B/key | 108 ns |
+| hash-only (8 B hash per rank) | 3.39 bits/key | 16.4 B/key | 81 ns |
+| exact (key pointer + length per rank) | 3.39 bits/key | 24.4 B/key | 118 ns |
 
 Verification is 400× the size of the hash and dominates the lookup: the hash
 is ~5 ns, the 8 MB array it has to touch is 30–90 ns on a phone. That is the
@@ -601,13 +593,13 @@ The design decisions that are not obvious:
   such a filter: it rejects 98% of absent keys at n=4, 50% at n=32, and 0% at
   n=232, for four operations on every lookup. The `lenfp` word rejects at
   1/65536 for the price of the load that was going to happen anyway.
-- **errors instead of silence.** The keyword maps this was measured against
-  drop the key after a fixed number of probes while still reporting a full
-  count, and one of them refuses every first byte below `'_'` — that is all
-  uppercase letters and all digits, so `Error` and `7seg` can never be
-  found. `plumkw_add` returns `PLUMKW_ERR_FULL`, `_DUP`, `_LEN` (over
-  16 MiB), `_ID` (`id == 0` is the empty marker) or `_ARG`, and the count is
-  only incremented for keys that were stored.
+- **errors instead of silence.** A keyword map that gives up after a fixed
+  number of probes while still reporting a full count is a map that silently
+  stops finding its own keywords; one that rejects a first byte below `'_'`
+  is a map that cannot hold `Error` or `7seg`. `plumkw_add` returns
+  `PLUMKW_ERR_FULL`, `_DUP`, `_LEN` (over 16 MiB), `_ID` (`id == 0` is the
+  empty marker) or `_ARG`, and the count only includes keys that were
+  stored.
 - **length is part of the key.** `"if"` and `"ifx"` differ, an embedded NUL
   is data, and a 300-byte identifier is legal; `test_kw` checks all three.
 - **rebuild per machine, never persist.** The little-endian packing of
@@ -621,24 +613,21 @@ systematic + Reed-Solomon frame, per-packet residual coding, NACK-driven
 recovery, a measured RTO and a congestion window. `make rudp-test` runs it
 under ASan/UBSan and is part of `make test`.
 
-It exists because the version it replaces described a protocol its code did
-not implement, and each of those defects is now a test rather than a
-comment:
+Every claim the protocol makes is a test, and `sh examples/rudp/mutate.sh`
+breaks the code four ways to check that each test actually holds the claim:
 
-| claim in the old file | what the test does |
-|---|---|
-| "checksummed packets" | flips every bit of the covered region (header tail + payload) and requires detection; the old sum covered its own field, so `pkt_intact` rejects 100% of well-formed packets |
-| "100% 2-loss recovery" | drops every pair of data packets, rebuilds them, compares bytes; the queue was two slots short of `k + n` and silently discarded both parity packets |
-| "NACK triggers recovery" | `recover()` had no caller and chained the delta across the whole superframe, which makes a single lost packet unsolvable; now it is per packet and the 2x2 GF solve runs |
-| "retransmit after RTO" | no timer consulted `retransmit_timeout_ms`; now the RTO follows the measured RTT, and the test waits for it |
-| "congestion control" | `in_flight` counted one frame but decremented per ACK, and the window never closed; now it counts frames, halves on loss, and every stat counter is asserted |
+| claim | what the test does | mutation it catches |
+|---|---|---|
+| "checksummed packets" | flips every bit of the covered region (header tail + payload) and requires detection | a checksum that covers its own field, so `pkt_intact` rejects well-formed packets |
+| "100% 2-loss recovery" | drops every pair of data packets, rebuilds them, compares bytes | a queue one slot short of `k + n`, which silently discards both parity packets |
+| "NACK triggers recovery" | a lost packet is recovered through `recover()` | residual chaining across the superframe, which makes a single lost packet unsolvable |
+| "retransmit after RTO" | the RTO follows the measured RTT and the test waits for it | a `retransmit_timeout_ms` that no timer consults |
+| "congestion control" | `in_flight` counts frames, halves on loss, every stat counter asserted | a window that never closes, or an `in_flight` decremented per ACK |
 
-Four deliberate mutations of the new file are run by
-`sh examples/rudp/mutate.sh`, which asserts the suite catches each one. That
-is what makes the table above a test and not a claim — a suite that passes
-under a mutated implementation is not testing anything — checksum covering itself, a 64-slot queue, cross-packet
-residual chaining, and an unvalidated `len` — and each one fails the test
-(the last one by faulting, which is the over-read the check prevents).
+A suite that passes under a mutated implementation tests nothing, so each of
+the four mutations (checksum covering itself, a 64-slot queue, cross-packet
+residual chaining, an unvalidated `len`) must fail the test — the last one by
+faulting, which is the over-read the check prevents.
 
 The integrity check is `plumshash64` truncated to 32 bits by default; a CRC
 gives burst guarantees a hash does not, so `-DRUDP_USE_PLUMSHASH=0` selects
@@ -663,18 +652,14 @@ Device: AArch64 Snapdragon (8-core), clang -O3 -march=native, 2026-09-11.
 > scale, so absolute ns/op are not reproducible run-to-run — a stray boost or
 > drift bin lands inside single measurements. Treat the field *ratios within a
 > row* as the signal, not the absolute values, and read only margins larger
-> than ~10% as real. Two artifacts below: the 96B and 255B latency rows, and
-> the 4KB throughput row, where xxh3 measured 114.0ns on 2026-09-09 and 92.7ns
-> on 2026-09-11 while every other cell in that row moved by less than 1%. The
-> v1.1.0 improvement quoted in the Reading section is from an in-process
-> interleaved harness (min-of-15, variants rotated per rep, core-pinned) that
-> cancels this drift.
+> than ~10% as real. Any single cell can be an artifact; the 96B and 255B
+> latency rows and the 4KB throughput row are known to be, which is why no
+> claim in this README rests on one cell.
 >
-> **v1.4.0 note:** the `plums` column above 384B is from the pre-v1.4.0 rot
-> path — that path is gone (see "The bulk region" above). On those sizes the
-> mum path is faster than the rot path was below ~512B and 1.3-1.9x slower
-> above it; the tables below were published before the change and have not
-> been re-measured since (the device was busy when this was written).
+> **The `plums` column above 384B** was measured on the rotation kernel
+> described under "The bulk region"; the mum path that ships is slightly
+> faster at 392B and 1.3-1.9x slower above ~512B. Re-running `make bench`
+> regenerates the whole table.
 
 ### Latency (ns/op, lower is better)
 
@@ -752,8 +737,8 @@ inside the drift — read margins, not ranks.
 - **0-16B latency**: lowest or tied-lowest in every row (0B 3.0 vs 4.7-7.1;
   4B 5.7 vs 5.0-9.2; 8B 6.7 vs 7.2-9.7).
 - **1-32B**: a three-way scrum — plums, xxh3 and rapidhash land within
-  ~1.5ns and the order flips between runs (1B: xxh3 4.8 vs plums 6.2 here;
-  plums 5.9 vs xxh3 6.7 on 2026-09-09).
+  ~1.5 ns and the order flips between runs (1B: xxh3 4.8 against plums 6.2
+  here, the reverse of another run).
 - **47-112B latency**: leader in every row (47B 6.7 vs 8.4-16.1; 112B 12.0),
   the exception being wyhash's 10.1 at 112B.
 - **bulk 8KB-16KB**: ahead of every other variant on *both* harnesses by
@@ -765,13 +750,6 @@ inside the drift — read margins, not ranks.
 Everything else (128-192B, 256B-1KB latency, 4KB throughput) sits inside the
 noise: cells that differ by less than ~10% in this table have flipped
 direction between runs.
-
-The v1.0.0 → v1.1.0 change replaces the 113-384B 7-lane/112B mum path with a
-3-lane/48B one. Measured on the drift-free interleaved harness, that closes a
-20-50% latency/throughput gap to wyhash in that window (20-33% faster in
-160-320B; e.g. 160B 29.5→20.3ns, 224B 39.3→26.3ns). The 255B latency row
-above is a measurement artifact, not the 3-lane regressing (255 = 5×48+15, a
-tail size the interleaved harness pins at ~28ns, on par with 256B).
 
 Reproduce: `make bench` — writes these tables (min-of-7 `bench_compete` vs
 the field, unpinned) to `bench_results.txt` and then prints raw bandwidth from
@@ -794,7 +772,7 @@ aarch64/NEON, so the x86 paths are never built here unless named.
 |------|----------------|
 | `test_sanitize` (ASan/UBSan) | determinism, seed sensitivity, per-position flips, avalanche ~32/64 bits (ideal), no adjacent-length collisions |
 | `test_quality` | 21/21 SMHasher-style checks (sanity, avalanche >= 25%, chi², sparse, seed independence, appended-zeroes, permutation) |
-| `test_comb16` | SMHasher Combination 16-byte reproduction: all keys distinct at every block size 16-352B — no low-weight collapse. The gate asserts 66 data rows (3 variants x 22 sizes) with `maxgroup=1` on every one; a collapse fails it. (This caught the old linearity bug in the 16-352B window: the rotr23 lane mixes were linear in the data and a pure-XOR compression tree collapsed 100K keys to ~4K hashes.) Note the ceiling: 352B sits below the old 384B boundary, so this test never touched the bulk path — `test_bulk` covers that now |
+| `test_comb16` | SMHasher Combination 16-byte reproduction: all keys distinct at every block size 16-352B — no low-weight collapse. The gate asserts 66 data rows (3 variants x 22 sizes) with `maxgroup=1` on every one; a collapse fails it. A lane mix that is linear in the data, under a pure-XOR compression tree, collapses 100K keys to ~4K hashes — that is what this row forbids. Its ceiling is 352B, so the bulk region has its own gate (`test_bulk`) |
 | `test_security` | multicollision bound, seed recovery attempt, differential, whitening bypass, strict avalanche, hash-flooding, length extension |
 | `test_edge` | path-boundary keys, pattern keys, tiny/long key extremes |
 | `test_extensive` | broad sanity/chi²/avalanche matrix + throughput spot checks |
@@ -802,13 +780,13 @@ aarch64/NEON, so the x86 paths are never built here unless named.
 | `test_hybrid_security` (ASan/UBSan) | forged handle OFFSETS past the chunk cap (read and evict), a forged prefix length at a valid location, malformed/out-of-range/tier-mismatched/free-slot handles, 65,536-byte length roundtrip/dedup, oversized-length rejection, invalid pool ids, AVX2 tail bounds |
 | `test_hybrid_lifecycle` (ASan/UBSan) | delete semantics: evict/intern churn does not exhaust the table, dedup survives an eviction, deleted slots are reused, scratch tier survives epoch churn, stale handles resolve `NULL` |
 | `test_mt_chunk` (plain build, no ASan) | 8 threads x 480k disjoint strings across an arena chunk boundary under contention; every handle resolved and its bytes recomputed. Fails on any build that takes the arena chunk bookkeeping outside the pool lock |
-| `test_epoch_race` (ASan/UBSan) | 4 readers inside `hybrid_str`/`hybrid_copy`/`intern_scratch` against 400 epoch boundaries (paused every fourth, so readers sit inside a resolve when the next lands) and then 300 ms of back-to-back boundaries — ~34k boundaries and ~110k copies on this device, which also carries the epoch past the 10-bit wrap many times over; then 1100 more boundaries and a deterministic wrap check: the boundary must not free memory a reader can still name, every copy must be the exact bytes or 0, and the scratch tier must still resolve after the wrap. Fails on the old free-on-boundary reclaim (heap-use-after-free) and on an unmasked epoch compare. The summary line counts the checks that ran (`Results: 8 passed, 0 failed`) instead of printing a constant |
+| `test_epoch_race` (ASan/UBSan) | 4 readers inside `hybrid_str`/`hybrid_copy`/`intern_scratch` against 400 epoch boundaries (paused every fourth, so readers sit inside a resolve when the next lands) and then 300 ms of back-to-back boundaries — ~34k boundaries and ~110k copies on this device, which also carries the epoch past the 10-bit wrap many times over; then 1100 more boundaries and a deterministic wrap check: the boundary must not free memory a reader can still name, every copy must be the exact bytes or 0, and the scratch tier must still resolve after the wrap. Fails if a boundary frees a chunk (heap-use-after-free) or if the epoch compare is unmasked. The summary line counts the checks that ran (`Results: 8 passed, 0 failed`) instead of printing a constant |
 | `test_map` (ASan/UBSan) | `plummap.h` against a plain-array model: update across a grow without re-copying the key, tombstone reuse (proved by the slot count and the tombstone count after reinserting), delete keeping neighbours resolvable, iteration exactly once per live entry, 200k random ops, the 20-bit key limit |
 | `test_perfect` | `plumperfect.h` at n = 0…8 (the empty/short tables), then the rank path at 1k/100k/1M: every key must map into `[0,n)`, the ranks must be a permutation (checked as a bitmap, not a sort), `plumperfect_index` and `plumperfect_index_hash` must agree, absence must still return a legal rank, and two builds over the same keys must produce the same ranks and the same bytes. Duplicate keys must return `ERR_DUPKEY` and the refused table must stay safe to query |
-| `test_index` | `plumindex.h`: every key returns its own value, absent keys are refused over a 4096-probe sample, a key one byte longer than a present one is refused (where a length-blind check passes), a `NULL` value is still a present key (`find` versus `get`), `set` cannot create a key, the same keys give the same ranks, duplicate keys are refused. This suite caught the failed-build path that left `n` set over a freed table — a `get` after `ERR_DUPKEY` dereferenced NULL |
+| `test_index` | `plumindex.h`: every key returns its own value, absent keys are refused over a 4096-probe sample, a key one byte longer than a present one is refused (where a length-blind check passes), a `NULL` value is still a present key (`find` versus `get`), `set` cannot create a key, the same keys give the same ranks, duplicate keys are refused. A `get` after `ERR_DUPKEY` must not dereference a freed table — a failed build that leaves `n` set over freed memory is the bug this pins |
 | `test_collide` | the index against key sets built to collide: 150 identical bytes plus six digits, 8-byte counters (one byte of entropy), six shared bytes of eight, and keys *selected by their hash* so that all of them land in cell 0 (1.2M scanned to collect 200k). Each must round-trip, be a permutation, and refuse absent keys in the same shape; a set that cannot be placed may fail, but it may never succeed and be wrong. The flood set is 15.78 var/mean and 29.7% promoted, and still builds |
 | `test_kw` | `plumkw.h`: every keyword class a scanner meets (uppercase, digit-first, single byte, leading underscore, `C++`, 23-byte) finds its id; 200k absent keys produce no hit; a key plus one byte is not the key; duplicates return `_DUP` and keep the original id; a table too small returns `_FULL` and the count only includes keys actually stored; 300-byte, embedded-NUL and empty keys round-trip; `id 0` and over-long lengths are refused before any read; two builds over the same keys produce identical slot bytes; loads from 8 to 2048 keys all find every key |
-| `test_bulk` | the bulk region (>384B), the one the other gates could not see: one flipped bit vs one flipped bit (bit `b` of word `w` versus bit `(b+41) mod 64` of word `w+7`) must never collide — 0 collisions required at 392/600/1024/4096B across three seeds; sparse keys (<=2 set bits) must all hash differently at 392/1024/4096B (the v1.2.0 header collapsed 4.9M of them onto 100,577 hashes); the last byte and the last word must affect the hash; 64 neighbouring lengths must all differ. Fails against the v1.2.0 header (7 failures) |
+| `test_bulk` | the bulk region (>384B), which the 352B combination test cannot reach: one flipped bit against one flipped bit (bit `b` of word `w` versus bit `(b+41) mod 64` of word `w+7`) must never collide — 0 collisions required at 392/600/1024/4096B across three seeds; sparse keys (<=2 set bits) must all hash differently at 392/1024/4096B (a linear kernel collapses 4.9M of them onto 100,577 hashes); the last byte and the last word must affect the hash; 64 neighbouring lengths must all differ. A linear lane step fails it in 7 places |
 
 `test_map` also has its own mutation gate — `make mutate-map` (or
 `sh mutate_map.sh`) reintroduces seven defects one at a time (key bytes not
@@ -817,7 +795,7 @@ leaves the count alone, a grow that re-places a slot at the wrong arena
 coordinate, an insert that steps over a tombstone, an off-by-one stored
 length, iteration that skips half the table) and asserts the suite FAILS on
 each. The load threshold is left alone on purpose: growing at 100% instead
-of 75% is slower, not wrong.
+of 8/5 is slower, not wrong.
 
 Standalone suite, built by `make all` and run by CI:
 
@@ -857,19 +835,26 @@ cmake -B build && cmake --build build -j
 
 ## Status
 
-**v1.4.0** — three headers, all MPL-2.0: `plumshash.h` (the hash),
-`hybrid_intern.h` (the intern pool) and `plummap.h` (the key → value map).
+`plumshash.h` is 1.3.0 and the five structures that build on it are
+`structures/hybrid_intern.h` (2.0.0), `structures/plummap.h`,
+`structures/plumperfect.h`, `structures/plumindex.h` and
+`structures/plumkw.h`. All MPL-2.0, all header-only, none of them depends on
+another beyond `plumshash.h`.
 
-| Version | Change |
-|---------|--------|
-| v1.0.0 | one header, 5 measured paths (113-384B was 7-lane/112B) |
-| v1.1.0 | 113-384B becomes 3-lane/48B mum — 20-33% faster in that window |
-| v1.2.0 | `hybrid_intern.h`: two-tier intern pool on the same hash |
-| v1.3.0 | `plummap.h`: the second table structure (key → value); the epoch boundary reclaimed by reset instead of free; handle offsets bounds-checked |
-| v1.4.0 | `plumshash.h` v1.3.0: the rotr23 7-lane path (>384B) is removed — its lane mix was GF(2)-linear, so two keys differing in one flipped bit each collided for every base key and every seed, and the 4.9M <=2-set-bit keys of a 392B buffer collapsed onto 100,577 hashes (a hash-flooding primitive for long keys). The mum 3-lane path now covers every length above 112B: same quality, and faster than the rot path was below ~512B, 1.3-1.9x slower above it. **Breaking for len > 384** (hash values change; len <= 384 is bit-identical). `test_bulk` joins the gate and covers the region the old gate could not see |
+| | shape | use when |
+|---|---|---|
+| `plumshash.h` | one function, 4 length regions | you need a 64-bit hash |
+| `structures/hybrid_intern.h` | intern pool, 2 tiers, 8 B slot, handles | the same bytes arrive again and again and the caller wants identity, not a value |
+| `structures/plummap.h` | open addressing, 16 B slot, arena-owned keys | a mutable key → value table owned by one caller |
+| `structures/plumperfect.h` | minimal perfect hash, 3.4 bits/key | n known keys, a rank in `[0,n)`, no probe |
+| `structures/plumindex.h` | plumperfect + one word per rank | a read-mostly key → value index that must reject absent keys |
+| `structures/plumkw.h` | one probe, 16 B slot, ids | a few hundred keywords that never change |
 
-Benchmarked on one SoC, one compiler, one input pattern. Verify on your
-target hardware before trusting it in production.
+Every one of them is built and tested by `make test` on the machine it runs
+on, and the invariants each one promises are the subject of its gate. The
+numbers in this README come from one SoC, one compiler and one input
+pattern: verify them on your target hardware before trusting them in
+production.
 
 ## License
 

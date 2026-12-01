@@ -56,11 +56,12 @@ static int mt_key(char *buf, size_t cap, int tid, int i) {
 /* The reservation helper, without threads. An insert reserves its range
  * OUTSIDE the pool lock (that is what makes the copy scale), so an insert
  * that then loses the dedup race inside the lock -- the string was interned
- * while it waited -- has a range it will never publish. It used to be
- * abandoned, growing the arena once per lost race. `_arena_unreserve` hands
- * it back, but only when it is still the chunk's tail: a range that has
- * another reservation above it must be left alone, or the CAS would cancel
- * somebody else's bytes. All four cases are checked here. */
+ * while it waited -- holds a range it will never publish. Leaving it
+ * abandoned would grow the arena once per lost race, so
+ * `_arena_unreserve` hands it back, but only when it is still the chunk's
+ * tail: a range with another reservation above it must be left alone, or
+ * the CAS would cancel somebody else's bytes. All four cases are checked
+ * here. */
 static int unreserve_phase(void) {
     int fails = 0;
     HybridPool *hp = hybrid_create(3, 512, 512);

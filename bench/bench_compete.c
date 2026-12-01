@@ -4,7 +4,9 @@
  *   LATENCY    serial seed dependency (hash-table model), fixed buffer
  *   THROUGHPUT independent seeds over a rotating chunk pool (ILP model)
  * Randomized (variant,size) order, min-of-3, adaptive iterations.
- * Compile: clang -O3 -march=native -o bench_compete bench_compete.c refs/t1ha/t1ha2.c -Irefs
+ * Compile: clang -O3 -march=native -o bench_compete bench/bench_compete.c \
+ *             refs/t1ha/t1ha2.c -Irefs
+ * or: make bench_compete
  */
 #define PLUMSHASH_IMPLEMENTATION
 #include "plumshash.h"
