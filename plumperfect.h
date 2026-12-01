@@ -55,9 +55,12 @@
 
 /* Displacement field width in bits; the top code is the escape tag, so a cell
    can store displacements 0 .. (2^W - 2).  W=3 keeps only d<7 and promotes
-   ~16% of keys; W=5 promotes ~2% and is where the total stops falling. */
+   ~16% of keys; W=5 promotes ~2% at m >= 2n.  With a tighter m (below) the
+   cells are fuller and a cell needs more tries before it gives up, so W=7 is
+   where the total stops falling: 1.35n / 6 cells / W=7 is 3.39 bits/key, and
+   W=5 at the same m costs more in promotions than it saves in width. */
 #ifndef PLUMPERFECT_W
-#define PLUMPERFECT_W 5
+#define PLUMPERFECT_W 7
 #endif
 
 /* Bits per rank-table entry is 32 * PLUMPERFECT_RANK_BLOCK out of the main
@@ -67,10 +70,17 @@
 #define PLUMPERFECT_RANK_BLOCK 1
 #endif
 
-/* Cells per key: m is the next power of two >= n / PLUMPERFECT_LAMBDA_DEN.
-   Larger m -> fewer promotions, more bitmap. 2 (m >= 2n) is the usual choice. */
-#ifndef PLUMPERFECT_LAMBDA_DEN
-#define PLUMPERFECT_LAMBDA_DEN 2
+/* m = n * M_NUM / M_DEN slots: the bitmap costs m/n bits per key, so this is
+   the single biggest term and it is worth NOT rounding up.  A power of two
+   rounds 1.0x..2.0x (1.33x on average); exact m lets the ratio itself be
+   tuned.  1.35 is where the curve bottoms out - below it the cells fill up
+   and the promotion rate (0.19 bits/key of ladder at 1.35, 0.8 at 1.15)
+   costs back more than the bitmap saves. */
+#ifndef PLUMPERFECT_M_NUM
+#define PLUMPERFECT_M_NUM 135
+#endif
+#ifndef PLUMPERFECT_M_DEN
+#define PLUMPERFECT_M_DEN 100
 #endif
 
 #ifndef PLUMPERFECT_MAX_LEVELS
@@ -156,7 +166,9 @@ static inline size_t pf_cell_of(uint64_t h, size_t cells) {
 }
 static inline uint64_t pf_step_of(uint64_t h) { return pf_rotl(h, 32) | 1ULL; }
 static inline size_t pf_slot_of(uint64_t h, unsigned d, size_t m) {
-    return (size_t)((h + (uint64_t)d * pf_step_of(h)) & (uint64_t)(m - 1));
+    /* mulhi, not a mask: m need not be a power of two, so the bitmap can be
+       sized to n*135/100 instead of the next 2^k above it. */
+    return (size_t)pf_mulhi(h + (uint64_t)d * pf_step_of(h), (uint64_t)m);
 }
 
 /* ── packed displacement fields ─────────────────────────────────────────── */
@@ -308,9 +320,9 @@ int plumperfect_build(plumperfect *pf, const void *const *keys, const size_t *le
     if (n > 0xFFFFFFFFu) return PLUMPERFECT_ERR_INTERNAL; /* uint32 indices */
 
     pf->cells = n / PLUMPERFECT_CELLS ? n / PLUMPERFECT_CELLS : 1;
-    /* m ~ n * LAMBDA_DEN (2 -> two slots per key); rounded up to a power of
-       two so the slot reduction is a mask. */
-    pf->m = (size_t)1 << pf_clog2((uint64_t)n * (uint64_t)PLUMPERFECT_LAMBDA_DEN);
+    /* m = n * M_NUM / M_DEN, exactly: the slot reduction is a mulhi, so m does
+       not have to be a power of two and the bitmap is not rounded up. */
+    pf->m = (size_t)(((uint64_t)n * (uint64_t)PLUMPERFECT_M_NUM) / (uint64_t)PLUMPERFECT_M_DEN);
     if (pf->m < 2) pf->m = 2;
 
     uint64_t *h = malloc(n * sizeof *h);
@@ -436,7 +448,7 @@ size_t plumperfect_bytes(const plumperfect *pf) {
     size_t b = sizeof *pf;
     if (!pf->n) return b;
     b += (pf->cells * (size_t)PLUMPERFECT_W) / 8 + 8;
-    b += (pf->m / 8) + 16;
+    b += ((pf->m + 7) / 8) + 16;
     b += (pf->m / (64 * PF_RB) + 2) * sizeof(uint32_t);
     for (size_t l = 0; l < pf->levels; l++) {
         b += pf->lv[l].m / 8 + 16;

@@ -424,17 +424,32 @@ plumperfect_free(&pf);
 ```
 
 The table is three pieces: a bitmap of the n occupied slots out of m
-(`m = 2n`), one packed displacement per cell (6 cells per key, 5 bits each),
+(`m = 1.35n`), one packed displacement per cell (6 cells per key, 7 bits each),
 and a popcount rank index over the bitmap. One multiply picks the cell, one
-`(h + d·step) & (m-1)` picks the slot, one popcount turns the slot into a
+`mulhi(h + d·step, m)` picks the slot, one popcount turns the slot into a
 rank in `[0,n)`. The hash constant is the same golden-ratio multiply the bulk
 path already uses, so a key that has been hashed is never hashed twice.
 
-| n=1M | bits/key | promoted | levels | build |
+| n=1M | bits/key | promoted | levels | lookup |
 |---|---|---|---|---|
-| default: `W=5`, 6 cells/key, rank block 1 | **4.04** | 1.3% | 14 | 22–110 ns/key |
-| `-DPLUMPERFECT_RANK_BLOCK=8` | **3.11** | 1.3% | 14 | same |
-| `-DPLUMPERFECT_W=2 -DPLUMPERFECT_CELLS=2` | 5.69 | 34.2% | 18 | same |
+| default: `m=1.35n`, `W=7`, 6 cells/key, rank block 1 | **3.39** | 4.3% | 17 | ~23 ns |
+| `-DPLUMPERFECT_RANK_BLOCK=8` | **2.74** | 4.3% | 17 | ~55 ns |
+| `-DPLUMPERFECT_M_NUM=200 -DPLUMPERFECT_W=5` (what it cost before) | 3.93 | 1.3% | 14 | ~21 ns |
+| `-DPLUMPERFECT_W=2 -DPLUMPERFECT_CELLS=2` | 4.64 | 37.5% | 20 | ~40 ns |
+
+Where the bits go, and which knob moves them: `m/n` is the bitmap (1.35 of
+3.39), `32/(64·rank_block)` is the rank index (0.68 at block 1, 0.08 at 8), and
+`W/6` is the displacement (1.17). Two of the three were a round number until
+this was measured. `m` used to be the next power of two at or above 2n, which
+rounds 1.0×–2.0× (1.33× on average) and threw away up to 0.9 bits/key; the slot
+reduction is a mulhi now, so `m` is exact and the ratio itself is tunable.
+Below 1.35n the cells fill up faster than the bitmap shrinks and promotions
+cost back what the bitmap saved. The rank block is a straight trade of memory
+for popcounts: 8 puts the whole rank window inside one 64-byte line and is
+worth 0.65 bits/key here, but this device charges ~5 ns per extra word scanned.
+
+Building at 1.35n is the slow part — 200 ns/key against 79 at 2n, because
+fuller cells need more displacement tries before they give up.
 
 The third row is a stress test, not a configuration: at `W=2` only two of
 three displacements fit and a third of the keys have to leave stage 1, which
@@ -485,8 +500,8 @@ if (plumindex_find(&ix, key, keylen, &rank)) { /* present, rank known */ }
 
 | n=1M | hash | whole index | get |
 |---|---|---|---|
-| hash-only (8 B hash per rank) | 4.04 bits/key | 16.5 B/key | 52–62 ns |
-| exact (key pointer + length per rank) | 4.04 bits/key | 24.5 B/key | 81–92 ns |
+| hash-only (8 B hash per rank) | 3.39 bits/key | 16.4 B/key | 76 ns |
+| exact (key pointer + length per rank) | 3.39 bits/key | 24.4 B/key | 108 ns |
 
 Verification is 400× the size of the hash and dominates the lookup: the hash
 is ~5 ns, the 8 MB array it has to touch is 30–90 ns on a phone. That is the

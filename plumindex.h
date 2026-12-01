@@ -24,8 +24,8 @@
  * Both are far larger than the 4 bits/key hash — that is the point: the
  * perfect hash is what makes the *lookup* one probe, the verification is the
  * price of the table actually meaning something.  Measured at n=1M (test_index,
- * test_collide): 4.04 bits/key for the hash, 16.5 bytes/key for the whole
- * hash-only index, 24.5 bytes/key exact (exact mode drops the hash array: the
+ * test_collide): 3.39 bits/key for the hash, 16.4 bytes/key for the whole
+ * hash-only index, 24.4 bytes/key exact (exact mode drops the hash array: the
  * memcmp decides, so storing both would buy nothing).  Lookup is
  * memory-bound, not hash-bound: 8 random bytes per query into an 8 MB array
  * cost 30-90 ns on a phone while the hash itself is ~5 ns.
