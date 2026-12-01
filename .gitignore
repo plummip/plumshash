@@ -28,6 +28,9 @@ bench_plums
 test_epoch_race
 test_map
 test_bulk
+test_perfect
+test_index
+test_collide
 
 # ── Tooling ──────────────────────────────────────────────────────────────
 compile_commands.json

@@ -406,6 +406,118 @@ slower than the Swiss table it is measured against, and its callers usually
 own their map; wrap the calls that are actually shared rather than paying for
 a lock nobody needed.
 
+## plumperfect.h — the perfect hash, and plumindex.h on top of it
+
+`plumperfect.h` is the third table structure, and the only one that answers
+"where is this key" without a probe: the slot is computed, not searched.
+
+```c
+#define PLUMSHASH_IMPLEMENTATION
+#include "plumshash.h"
+#define PLUMPERFECT_IMPLEMENTATION
+#include "plumperfect.h"
+
+plumperfect pf;
+if (plumperfect_build(&pf, keys, lens, n) == PLUMPERFECT_OK)
+    size_t rank = plumperfect_index(&pf, key, keylen);   /* one multiply, one popcount */
+plumperfect_free(&pf);
+```
+
+The table is three pieces: a bitmap of the n occupied slots out of m
+(`m = 2n`), one packed displacement per cell (6 cells per key, 5 bits each),
+and a popcount rank index over the bitmap. One multiply picks the cell, one
+`(h + d·step) & (m-1)` picks the slot, one popcount turns the slot into a
+rank in `[0,n)`. The hash constant is the same golden-ratio multiply the bulk
+path already uses, so a key that has been hashed is never hashed twice.
+
+| n=1M | bits/key | promoted | levels | build |
+|---|---|---|---|---|
+| default: `W=5`, 6 cells/key, rank block 1 | **4.04** | 1.3% | 14 | 22–110 ns/key |
+| `-DPLUMPERFECT_RANK_BLOCK=8` | **3.11** | 1.3% | 14 | same |
+| `-DPLUMPERFECT_W=2 -DPLUMPERFECT_CELLS=2` | 5.69 | 34.2% | 18 | same |
+
+The third row is a stress test, not a configuration: at `W=2` only two of
+three displacements fit and a third of the keys have to leave stage 1, which
+is the cheapest possible exercise of the escape path. The escape path is why
+the displacement is capped at all — the top code of the field is a tag, a
+tagged cell sets no bits, and its keys go to a BBHash-style ladder of levels
+(claim-unique slots, ~e^−1 placed per level). Capping costs ~0.5 bits/key on
+the median cell and buys a bounded build: a cell that cannot be placed after
+30 tries is promoted instead of scanned to exhaustion.
+
+`pf_has_dup` walks the hashes once and returns `ERR_DUPKEY` for an equal
+64-bit hash rather than building a table with a hole: equal hashes cannot get
+distinct ranks. Same-key-and-length pairs collide by definition, so the
+contract is "distinct bytes, distinct hashes" — same as everywhere else here.
+
+### Two designs that were built, measured, and rejected
+
+**A tower of φ powers.** φ^k is a unit mod 2^64, so `x ↦ x·φ^k` is a
+bijection and the collision relation on the low bits is *identical* on every
+level: a ladder of φ powers places 0% at level 1 forever. The high word is no
+better for the opposite reason — `mulhi` drops the low bits, and the keys a
+tower promotes are exactly the clusters that differ only in those bits. A
+ladder has to avalanche (splitmix), so φ belongs in the leaf hash, once per
+key, and never in the level constants.
+
+**A 3-D cell matrix.** Three shift axes from a golden-like constant (plastic,
+x³=x+1, for two dimensions) fit *no better* than a 1-D cell array at the same
+cell count: 4.75 bits/key either way at 1M keys, and 3 multiplies per lookup
+instead of 1. Occupancy is Poisson, and Poisson does not care about geometry.
+φ in 3-D does not degrade, it collapses exactly to p² live cells, which shows
+up as a placer that cannot place 64² of them.
+
+## plumindex.h — the index
+
+The perfect hash places a key; it cannot reject one, because an absent key
+still hashes into `[0,n)`. `plumindex.h` adds exactly that:
+
+```c
+#define PLUMINDEX_IMPLEMENTATION
+#include "plumindex.h"
+
+plumindex ix;
+plumindex_build(&ix, keys, lens, values, n, PLUMINDEX_STORE_KEYS);
+void *v = plumindex_get(&ix, key, keylen);     /* NULL if absent */
+size_t rank;
+if (plumindex_find(&ix, key, keylen, &rank)) { /* present, rank known */ }
+```
+
+| n=1M | hash | whole index | get |
+|---|---|---|---|
+| hash-only (8 B hash per rank) | 4.04 bits/key | 16.5 B/key | 52–62 ns |
+| exact (key pointer + length per rank) | 4.04 bits/key | 24.5 B/key | 81–92 ns |
+
+Verification is 400× the size of the hash and dominates the lookup: the hash
+is ~5 ns, the 8 MB array it has to touch is 30–90 ns on a phone. That is the
+honest price of an index that means anything — table size, not hash quality.
+Exact mode drops the hash array entirely (memcmp decides), which is why it
+costs 16 B/key rather than 24.
+
+`test_collide` runs the index against key sets built to collide:
+
+| set (n=200k) | cell var/mean | promoted | bits/key | get |
+|---|---|---|---|---|
+| control, ordinary strings | 1.02 | 0.10% | 4.78 | 34 ns |
+| 150 identical bytes + 6 digits | 1.01 | 0.09% | 4.78 | 80 ns |
+| 8-byte counters (1 byte entropy) | 1.04 | 0.14% | 4.78 | 33 ns |
+| 6 of 8 bytes shared | 1.00 | 0.13% | 4.78 | 34 ns |
+| **all keys chosen into one cell** | **15.78** | **29.7%** | 6.09 | 18–47 ns |
+
+The first four are the shapes real data takes, and the hash does not notice
+them: a uniform multiplier over a mixed input does not care that the keys
+share 150 bytes. The last one is an adversary with the implementation in
+hand, selecting 200k keys (out of 1.2M scanned) that all land in cell 0. It
+still builds — a third of the keys are promoted to the ladder, which costs
+1.3 bits/key — and every lookup stays one probe. What it does not do is
+degrade gracefully to scanning: the cost is paid as promotion at build time,
+not as probe count at query time.
+
+Both headers refuse to leave a broken table behind: a failed build
+(`ERR_DUPKEY`, `ERR_NOMEM`) leaves the index queryable and empty, because a
+half-built table that answers `NULL` for everything is a bug report, while one
+that dereferences a freed array is a crash in the caller's process.
+
 ## examples/rudp — the protocol claims as tests
 
 `examples/rudp/` is a worked consumer of the hash on an unreliable wire: a
@@ -574,14 +686,16 @@ the pinning caveat above).
 
 `make test` builds everything and runs the quality gate (15 binaries). Every
 binary's exit status is checked, not just the line it prints, so a failing
-test fails the gate. The same two targets are meant to run in CI (`.github/workflows/gate.yml`, `make
-test` then `make mutate-map`) on push and pull request — on x86-64 runners,
-which is also the only place the AVX2/SSE2 probe paths are exercised, since
-the developer machine is aarch64/NEON. That workflow file is not on `main`
-yet: GitHub rejects workflow files pushed with a token that lacks the
-`workflow` scope, so it is staged in the branch history and lands with one
-push once a scoped token is used. Until then the gate is the two commands
-above, run locally.
+test fails the gate. The same two targets run in CI
+(`.github/workflows/gate.yml`, `make test` then `make mutate-map`) on push
+and pull request, on four jobs: x86-64 SSE2, x86-64 AVX2, arm64 NEON, and
+x86-64 under gcc. Each job names its instruction set (`MARCH=x86-64`,
+`MARCH=x86-64-v3`, `MARCH=armv8-a`) instead of leaving it to
+`-march=native`, because the AVX2 and NEON paths are otherwise compiled only
+when the machine doing the build happens to have them — and the developer
+machine is aarch64/NEON, so the x86 paths are never built here at all. The
+same knob works locally: `make MARCH=x86-64-v3 test` builds the AVX2 path
+on a machine that has no AVX2 (it will not run there, but it will compile).
 
 | Gate | What it checks |
 |------|----------------|
@@ -597,6 +711,9 @@ above, run locally.
 | `test_mt_chunk` (plain build, no ASan) | 8 threads x 480k disjoint strings across an arena chunk boundary under contention; every handle resolved and its bytes recomputed. Fails on any build that takes the arena chunk bookkeeping outside the pool lock |
 | `test_epoch_race` (ASan/UBSan) | 4 readers inside `hybrid_str`/`hybrid_copy`/`intern_scratch` against 400 epoch boundaries (paused every fourth, so readers sit inside a resolve when the next lands) and then 300 ms of back-to-back boundaries — ~34k boundaries and ~110k copies on this device, which also carries the epoch past the 10-bit wrap many times over; then 1100 more boundaries and a deterministic wrap check: the boundary must not free memory a reader can still name, every copy must be the exact bytes or 0, and the scratch tier must still resolve after the wrap. Fails on the old free-on-boundary reclaim (heap-use-after-free) and on an unmasked epoch compare. The summary line counts the checks that ran (`Results: 8 passed, 0 failed`) instead of printing a constant |
 | `test_map` (ASan/UBSan) | `plummap.h` against a plain-array model: update across a grow without re-copying the key, tombstone reuse (proved by the slot count and the tombstone count after reinserting), delete keeping neighbours resolvable, iteration exactly once per live entry, 200k random ops, the 20-bit key limit |
+| `test_perfect` | `plumperfect.h` at n = 0…8 (the empty/short tables), then the rank path at 1k/100k/1M: every key must map into `[0,n)`, the ranks must be a permutation (checked as a bitmap, not a sort), `plumperfect_index` and `plumperfect_index_hash` must agree, absence must still return a legal rank, and two builds over the same keys must produce the same ranks and the same bytes. Duplicate keys must return `ERR_DUPKEY` and the refused table must stay safe to query |
+| `test_index` | `plumindex.h`: every key returns its own value, absent keys are refused over a 4096-probe sample, a key one byte longer than a present one is refused (where a length-blind check passes), a `NULL` value is still a present key (`find` versus `get`), `set` cannot create a key, the same keys give the same ranks, duplicate keys are refused. This suite caught the failed-build path that left `n` set over a freed table — a `get` after `ERR_DUPKEY` dereferenced NULL |
+| `test_collide` | the index against key sets built to collide: 150 identical bytes plus six digits, 8-byte counters (one byte of entropy), six shared bytes of eight, and keys *selected by their hash* so that all of them land in cell 0 (1.2M scanned to collect 200k). Each must round-trip, be a permutation, and refuse absent keys in the same shape; a set that cannot be placed may fail, but it may never succeed and be wrong. The flood set is 15.78 var/mean and 29.7% promoted, and still builds |
 | `test_bulk` | the bulk region (>384B), the one the other gates could not see: one flipped bit vs one flipped bit (bit `b` of word `w` versus bit `(b+41) mod 64` of word `w+7`) must never collide — 0 collisions required at 392/600/1024/4096B across three seeds; sparse keys (<=2 set bits) must all hash differently at 392/1024/4096B (the v1.2.0 header collapsed 4.9M of them onto 100,577 hashes); the last byte and the last word must affect the hash; 64 neighbouring lengths must all differ. Fails against the v1.2.0 header (7 failures) |
 
 `test_map` also has its own mutation gate — `make mutate-map` (or
