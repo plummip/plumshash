@@ -358,6 +358,8 @@ PlMap *m = pl_map_new(1024);              /* expected size; grows at 3/4 */
 pl_map_put(m, "cid", 3, 42, NULL);        /* keys are bytes, may contain NUL */
 uint64_t v;
 if (pl_map_get(m, "cid", 3, &v)) { /* v == 42 */ }
+/* many keys at once: prefetch the ctrl groups, then resolve */
+size_t found = pl_map_get_batch(m, keys, klens, vals, NULL, n);
 pl_map_del(m, "cid", 3, NULL);            /* tombstone, reused by the next put */
 
 PlMapIter it = { m, 0 };
@@ -388,10 +390,10 @@ repetitions:
 
 | path | ratio (plummap / Swiss map) |
 |------|------------------------------|
-| get (hit) | **0.77–0.84** — plummap ahead |
-| put (new key) | 0.87–1.00 — a tie, and it moved with device state |
-| put (update existing) | 1.04–1.13 — the baseline is ahead |
-| get (miss) | 1.05–1.41 — the baseline is ahead |
+| get (hit) | **0.83** — plummap ahead |
+| put (new key) | **0.83** — plummap ahead |
+| put (update existing) | 0.85–1.00 — a tie, and it moves with device state |
+| get (miss) | **0.73** — plummap ahead |
 
 The miss column is the interesting one: a 16-byte slot with only a tag has to
 follow the arena pointer before it can reject a candidate, while the 32-byte
@@ -400,6 +402,22 @@ length (20 bits) and a 12-bit fingerprint closed most of that gap — without it
 the miss ratio was 1.41 — and the remaining difference is the price of the
 half-size slot, which is what makes the hit path win. Recorded as measured,
 not tuned until it looks good: the next change has to beat these numbers.
+
+Two more things were measured rather than assumed. First, `M` is no longer a
+mask: a slot is found with `mulhi(h, M)`, so a table of 1M keys allocates 1.6M
+slots (25.6 MB) instead of the next power of two (2.1M slots, 33.6 MB), and the
+padding a mask forces is gone at every size that is not 2^n. The bucket is
+computed from the *rotated* hash, because `_pl_tag` is the top 7 bits and a
+plain `mulhi` takes its own bits from the top — bucket and tag became the same
+bits and the tag stopped rejecting anything; measured cost of that bug: put
+1.9x, miss 1.6x against the baseline.
+
+Second, `pl_map_get_batch` hashes `PL_MAP_BATCH` (8) keys, prefetches the ctrl
+group each one lands in, and only then resolves them, so 8 independent DRAM
+chains are in flight instead of one. Same `_pl_scan` per key — the prefetch
+just means the ctrl line is already there. 1M 16-byte keys: **81.7 ns/lookup
+one at a time, 42.6 ns in batches of 8** (−48%). It is additive, so a caller
+holding a single key keeps calling `pl_map_get`.
 
 The map is single-threaded on purpose. A lock on every `get` would make it
 slower than the Swiss table it is measured against, and its callers usually
@@ -593,6 +611,74 @@ The design decisions that are not obvious:
   `head` and the 8-byte reads in the hash make the table byte-order
   dependent.
 
+## plumudp.h — one datagram in, one datagram out
+
+A reliable-UDP protocol puts fields in front of a payload — magic, type,
+sequence, ack, window, length — and the receiver has to believe none of them
+until it has checked them. Every classic wire bug lives on that boundary: a
+length read out of a twenty-byte datagram, a `uint8_t` length truncating a
+300-byte payload, a `memcpy` of a packed struct that is only right because
+both ends were built by the same compiler.
+
+28 bytes of overhead, little-endian, byte-at-a-time accessors instead of
+packed structs:
+
+| off | size | field |
+|---|---|---|
+| 0 | 4 | magic `PLUD` |
+| 4 | 1 | version 1 |
+| 5 | 1 | type — `DATA` / `ACK` / `NACK` / `PARITY` |
+| 6 | 2 | flags, caller-defined |
+| 8 | 4 | seq |
+| 12 | 4 | ack |
+| 16 | 2 | wnd |
+| 18 | 2 | payload length |
+| 20 | *n* | payload |
+| 20+*n* | 8 | tag: `plumshash` over bytes `[0, 20+n)` |
+
+```c
+plumudp_pkt p = { .type = PLUMUDP_DATA, .seq = 7, .payload = msg };
+p.plen = (uint16_t)len;
+int n = plumudp_encode(buf, sizeof buf, &p);
+if (n < 0) return plumudp_strerror(n);
+
+plumudp_pkt q;
+if (plumudp_decode(&q, buf, (size_t)n) == PLUMUDP_OK) use(q.payload, q.plen);
+```
+
+**The tag is last, not in the header.** Put it in the header and the bytes it
+covers stop being contiguous — the payload has to be copied, or the hash has
+to continue into it, and `plumshash` has no streaming entry point by design.
+At the end, the tag covers one contiguous range: one hash call, no scratch
+buffer.
+
+**What the tag is and is not.** It catches accidental corruption with
+probability 1-2⁻⁶⁴ and costs one pass at hash speed — 126.6 ns to decode a
+1400-byte datagram against roughly 10 µs for the loopback syscall that
+carries it. It is not a CRC: crc32 catches *every* burst of 32 bits or less
+with certainty, which a 64-bit hash cannot promise. It is not a MAC: the
+seed is public and `plumshash` is not a cryptographic construction, so a peer
+who wants to forge a datagram can compute the tag. The protocol this was
+measured against (the RUDP in `~/hex`) seals each packet with a crc32 over
+the header and payload *then* a siphash-2-4 over the same bytes, which is the
+shape to keep when the peer is hostile: cheap filter first, authentication
+second.
+
+**Decode refuses rather than repairs**, and refuses in both directions: a
+length field shorter than the datagram is a truncation, one longer is a
+second packet hidden inside this one, and a receiver that accepts 1200 bytes
+for a 40-byte payload will happily frame the next two packets into it. Every
+field is validated before it is used to compute an address; `payload` points
+into the caller's buffer, so an accepted decode costs no copy.
+
+`test_udp.c`: 299 checks — every size and type round-trips, the encoder
+refuses one byte short of the buffer and any payload past the MTU, every
+truncation from zero to a full datagram is refused, every single-bit flip in
+a datagram is refused, 200k random byte corruptions are refused, a refused
+decode leaves its input untouched, and re-encoding the same fields produces
+the same bytes. Measured cost: 171.9 ns to encode and 126.6 ns to decode a
+1400-byte datagram.
+
 ## examples/rudp — the protocol claims as tests
 
 `examples/rudp/` is a worked consumer of the hash on an unreliable wire: a
@@ -759,7 +845,7 @@ the pinning caveat above).
 
 ## Testing
 
-`make test` builds everything and runs the quality gate (19 binaries). Every
+`make test` builds everything and runs the quality gate (20 binaries). Every
 binary's exit status is checked, not just the line it prints, so a failing
 test fails the gate. Name the instruction set when you need a path the
 building machine does not have: `make MARCH=x86-64-v3 test` builds the AVX2
@@ -787,6 +873,7 @@ aarch64/NEON, so the x86 paths are never built here unless named.
 | `test_index` | `plumindex.h`: every key returns its own value, absent keys are refused over a 4096-probe sample, a key one byte longer than a present one is refused (where a length-blind check passes), a `NULL` value is still a present key (`find` versus `get`), `set` cannot create a key, the same keys give the same ranks, duplicate keys are refused. This suite caught the failed-build path that left `n` set over a freed table — a `get` after `ERR_DUPKEY` dereferenced NULL |
 | `test_collide` | the index against key sets built to collide: 150 identical bytes plus six digits, 8-byte counters (one byte of entropy), six shared bytes of eight, and keys *selected by their hash* so that all of them land in cell 0 (1.2M scanned to collect 200k). Each must round-trip, be a permutation, and refuse absent keys in the same shape; a set that cannot be placed may fail, but it may never succeed and be wrong. The flood set is 15.78 var/mean and 29.7% promoted, and still builds |
 | `test_kw` | `plumkw.h`: every keyword class a scanner meets (uppercase, digit-first, single byte, leading underscore, `C++`, 23-byte) finds its id; 200k absent keys produce no hit; a key plus one byte is not the key; duplicates return `_DUP` and keep the original id; a table too small returns `_FULL` and the count only includes keys actually stored; 300-byte, embedded-NUL and empty keys round-trip; `id 0` and over-long lengths are refused before any read; two builds over the same keys produce identical slot bytes; loads from 8 to 2048 keys all find every key |
+| `test_udp` | `plumudp.h`: every size and type round-trips with the payload pointing into the datagram; the encoder refuses a buffer one byte short and any payload past the MTU; every field is refused on its own (magic, version, type, a length of 65535, a length of 0 with payload present, a length one past the datagram); every truncation and every single-bit flip is refused; 200k random corruptions are refused; a refused decode leaves the input byte-identical |
 | `test_bulk` | the bulk region (>384B), the one the other gates could not see: one flipped bit vs one flipped bit (bit `b` of word `w` versus bit `(b+41) mod 64` of word `w+7`) must never collide — 0 collisions required at 392/600/1024/4096B across three seeds; sparse keys (<=2 set bits) must all hash differently at 392/1024/4096B (the v1.2.0 header collapsed 4.9M of them onto 100,577 hashes); the last byte and the last word must affect the hash; 64 neighbouring lengths must all differ. Fails against the v1.2.0 header (7 failures) |
 
 `test_map` also has its own mutation gate — `make mutate-map` (or
