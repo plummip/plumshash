@@ -8,7 +8,7 @@
 #
 # Usage: sh mutate_map.sh    (from the repo root; exit 0 = all caught)
 set -e
-SRC=plummap.h
+SRC=structures/plummap.h
 TEST=test_map.c
 OUT=build/mut-map
 mkdir -p "$OUT"

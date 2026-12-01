@@ -9,11 +9,14 @@ dependencies, MPL-2.0.
   including 0, no globals, no allocation, no platform-specific code
 - **Verified** — SMHasher full battery (all 15 groups) + standalone quality
   gates (see [Testing](#testing))
-- **Ships with** — two table structures on the same hash: `hybrid_intern.h`,
-  a string-intern pool (lock-free reads, zero-copy `str()`, stable +
-  epoch-scratch tiers), and `plummap.h`, a key → value map
-  (see [hybrid_intern.h](#hybrid_internh--string-interning-on-plumshash) and
-  [plummap.h](#plummaph--the-key--value-table))
+- **Ships with** — two table structures on the same hash, in `structures/`:
+  `hybrid_intern.h`, a string-intern pool (lock-free reads, zero-copy
+  `str()`, stable + epoch-scratch tiers), and `plummap.h`, a key → value map
+  (see [structures/hybrid_intern.h](#structureshybrid_internh--string-interning-on-plumshash) and
+  [structures/plummap.h](#structuresplummaph--the-key--value-table))
+
+  Repo layout: `plumshash.h` and `plumudp.h` at the root, every table
+  structure in `structures/`, every benchmark in `bench/`.
 
 ## Quick start
 
@@ -129,7 +132,7 @@ is the better trade.
 Boundary tuning (min-of-15, variants rotated per rep, core-pinned) is
 unaffected by this change; only the region above 384B moved.
 
-## hybrid_intern.h — string interning on PlumsHash
+## structures/hybrid_intern.h — string interning on PlumsHash
 
 The second header in the repo: an intern pool keyed by the same hash, built
 around two tiers of **storage** and two tiers of **lifetime**.
@@ -239,7 +242,7 @@ opaque: do not read it as a float (it is not NaN-boxed any more).
 
 ```c
 #define PLUMSHASH_IMPLEMENTATION
-#include "hybrid_intern.h"
+#include "structures/hybrid_intern.h"
 
 HybridPool *hp = hybrid_create(1, 4096, 1024);   /* id, short/long size hints */
 SF_Handle h    = hybrid_intern(hp, "user:42", 7); /* T1 — lives until destroy */
@@ -339,7 +342,7 @@ about **2 ns** on a short string. The `resolve`, `copy_exact` and
 `copy_overhead` rows carry the same handles in the same shuffled order, so
 the delta is the contract, not a different cache behaviour.
 
-## plummap.h — the key → value table
+## structures/plummap.h — the key → value table
 
 The pool cannot be a map. It answers "these bytes are THIS string" — an
 identity, deduped, resolvable back to the bytes, with epochs and tiers — and
@@ -352,7 +355,7 @@ only), pointed at a different question.
 ```c
 #define PLUMSHASH_IMPLEMENTATION
 #include "plumshash.h"
-#include "plummap.h"
+#include "structures/plummap.h"
 
 PlMap *m = pl_map_new(1024);              /* expected size; grows at 3/4 */
 pl_map_put(m, "cid", 3, 42, NULL);        /* keys are bytes, may contain NUL */
@@ -424,7 +427,7 @@ slower than the Swiss table it is measured against, and its callers usually
 own their map; wrap the calls that are actually shared rather than paying for
 a lock nobody needed.
 
-## plumperfect.h — the perfect hash, and plumindex.h on top of it
+## structures/plumperfect.h — the perfect hash, and plumindex.h on top of it
 
 `plumperfect.h` is the third table structure, and the only one that answers
 "where is this key" without a probe: the slot is computed, not searched.
@@ -433,7 +436,7 @@ a lock nobody needed.
 #define PLUMSHASH_IMPLEMENTATION
 #include "plumshash.h"
 #define PLUMPERFECT_IMPLEMENTATION
-#include "plumperfect.h"
+#include "structures/plumperfect.h"
 
 plumperfect pf;
 if (plumperfect_build(&pf, keys, lens, n) == PLUMPERFECT_OK)
@@ -500,14 +503,14 @@ instead of 1. Occupancy is Poisson, and Poisson does not care about geometry.
 φ in 3-D does not degrade, it collapses exactly to p² live cells, which shows
 up as a placer that cannot place 64² of them.
 
-## plumindex.h — the index
+## structures/plumindex.h — the index
 
 The perfect hash places a key; it cannot reject one, because an absent key
 still hashes into `[0,n)`. `plumindex.h` adds exactly that:
 
 ```c
 #define PLUMINDEX_IMPLEMENTATION
-#include "plumindex.h"
+#include "structures/plumindex.h"
 
 plumindex ix;
 plumindex_build(&ix, keys, lens, values, n, PLUMINDEX_STORE_KEYS);
@@ -551,7 +554,7 @@ Both headers refuse to leave a broken table behind: a failed build
 half-built table that answers `NULL` for everything is a bug report, while one
 that dereferences a freed array is a crash in the caller's process.
 
-## plumkw.h — the static keyword map
+## structures/plumkw.h — the static keyword map
 
 `plumkw.h` is the other lookup problem: a tokenizer holds 50–1000 keywords
 that never change and asks about every identifier it scans. `plummap.h` is
@@ -714,7 +717,7 @@ for the reader to assume.
 
 Methodology (`bench_compete.c`): two harnesses, order-randomized (size,
 variant) pairs, min-of-3 per cell over shuffled reps. The tables below are
-min-of-7 runs of that binary — `python3 bench_min7.py --runs 7`, wired as
+min-of-7 runs of that binary — `python3 bench/bench_min7.py --runs 7`, wired as
 `make bench`. They are **unpinned**: pinning to one core (`make bench PIN=0`)
 measured 1.5-3x *slower* here (0B 10.2 vs 3.0ns; 16KB 798 vs 283ns), because
 the device's own background work shares that core and the scheduler can no
@@ -840,7 +843,7 @@ tail size the interleaved harness pins at ~28ns, on par with 256B).
 
 Reproduce: `make bench` — writes these tables (min-of-7 `bench_compete` vs
 the field, unpinned) to `bench_results.txt` and then prints raw bandwidth from
-`test_speed`. `make bench RUNS=5` shortens the sweep; `PIN=<cpu>` pins it (see
+`bench_speed`. `make bench RUNS=5` shortens the sweep; `PIN=<cpu>` pins it (see
 the pinning caveat above).
 
 ## Testing
@@ -892,7 +895,7 @@ Standalone suite, built by `make all` and run by CI:
 | `smhasher_plums.c` | SMHasher-style suite (sanity, avalanche, differential, chi², sparse, permutation, appended-zeroes) — runs in `.github/workflows/smhasher.yml` |
 
 Published benchmark tables come from `make bench`
-(`bench_min7.py --runs 7` over `bench_compete`, min per cell across runs,
+(`bench/bench_min7.py --runs 7` over `bench_compete`, min per cell across runs,
 unpinned). `make bench RUNS=n` shortens the sweep; `PIN=<cpu>` pins it —
 slower on this device, see the Benchmarks pinning caveat.
 

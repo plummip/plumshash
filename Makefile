@@ -16,8 +16,12 @@ endif
 # The knobs that are not the default build: MARCH=x86-64 (SSE2),
 # MARCH=x86-64-v3 (AVX2), MARCH=armv8-a (NEON).
 MARCH    ?= native
-CFLAGS   ?= -O3 -march=$(MARCH) -Wall -Wextra
-REF      := -Irefs -Irefs/t1ha -I.
+CFLAGS   ?= -O3 -march=$(MARCH) -Wall -Wextra $(INC)
+# The structures live in structures/ and the benchmarks in bench/; the
+# binaries stay at the top level so `./test_map` is still the command. -I.
+# keeps `#include "plumshash.h"` resolving from the headers in structures/.
+INC      := -I. -Istructures
+REF      := -Irefs -Irefs/t1ha $(INC)
 
 # On AArch64 the compiler outlines every atomic read-modify-write into a
 # helper call (`__aarch64_ldadd4_relax` and friends). The call and the
@@ -39,7 +43,7 @@ TESTS    := test_sanitize test_quality test_comb16 test_security test_headers \
             smhasher_plums test_edge test_extensive test_hybrid test_hybrid_security \
             test_hybrid_lifecycle test_mt_chunk test_epoch_race test_map test_bulk \
             test_perfect test_index test_collide test_kw test_udp
-BENCHES  := bench_compete test_speed bench_hybrid bench_swiss bench_map
+BENCHES  := bench_compete bench_speed bench_hybrid bench_swiss bench_map
 BINS     := $(TESTS) $(BENCHES)
 
 .PHONY: all test bench rudp rudp-test mutate-map clean
@@ -60,7 +64,7 @@ test_security: test_security.c plumshash.h
 	$(CC) -O2 $(REF) -o $@ test_security.c
 
 # Both headers in one TU — the v1.2.0 integration path (see test_headers.c).
-test_headers: test_headers.c plumshash.h hybrid_intern.h
+test_headers: test_headers.c plumshash.h structures/hybrid_intern.h
 	$(CC) $(CFLAGS) -pthread -o $@ test_headers.c
 
 smhasher_plums: smhasher_plums.c plumshash.h
@@ -70,30 +74,30 @@ smhasher_plums: smhasher_plums.c plumshash.h
 test_bulk: test_bulk.c plumshash.h
 	$(CC) $(CFLAGS) -o $@ test_bulk.c
 
-test_map: test_map.c plumshash.h plummap.h
-	$(CC) -O1 -g -march=$(MARCH) -Wall -Wextra -pthread \
+test_map: test_map.c plumshash.h structures/plummap.h
+	$(CC) $(INC) -O1 -g -march=$(MARCH) -Wall -Wextra -pthread \
 		-fsanitize=address,undefined -fno-sanitize-recover=all -o $@ test_map.c
 
 # The perfect hash: 4.04 bits/key at 1M keys, one probe per lookup, and a
 # displacement cap deep enough that the 1.3% it cannot place go to a ladder.
-test_perfect: test_perfect.c plumshash.h plumperfect.h
+test_perfect: test_perfect.c plumshash.h structures/plumperfect.h
 	$(CC) $(CFLAGS) -o $@ test_perfect.c
 
 # The index layer. A perfect hash can place a key but cannot reject one, so
 # this suite is about the rejection path: absent keys, one-byte near misses,
 # and a build that failed leaving nothing behind to dereference.
-test_index: test_index.c plumshash.h plumperfect.h plumindex.h
+test_index: test_index.c plumshash.h structures/plumperfect.h structures/plumindex.h
 	$(CC) $(CFLAGS) -o $@ test_index.c
 
 # Adversarial key sets: 150 shared bytes, one-byte-different counters, and
 # keys chosen by hash to flood a single cell with every key in the set.
-test_collide: test_collide.c plumshash.h plumperfect.h plumindex.h
+test_collide: test_collide.c plumshash.h structures/plumperfect.h structures/plumindex.h
 	$(CC) $(CFLAGS) -o $@ test_collide.c
 
 # The static keyword map. A tokenizer's keywords never change, so the
 # interesting checks are the keys a smarter map would refuse (uppercase,
 # digits, one byte) and the table admitting when it is full.
-test_kw: test_kw.c plumkw.h
+test_kw: test_kw.c structures/plumkw.h
 	$(CC) $(CFLAGS) -o $@ test_kw.c
 
 # The datagram boundary. The interesting cases are all refusals: a length
@@ -104,8 +108,8 @@ test_udp: test_udp.c plumudp.h plumshash.h
 
 # The epoch boundary against concurrent readers: ASan is the test (the old
 # free-on-boundary reclaim aborts here, the reset-to-base reclaim cannot).
-test_epoch_race: test_epoch_race.c plumshash.h hybrid_intern.h
-	$(CC) -O1 -g -pthread -fsanitize=address,undefined \
+test_epoch_race: test_epoch_race.c plumshash.h structures/hybrid_intern.h
+	$(CC) $(INC) -O1 -g -pthread -fsanitize=address,undefined \
 		-fno-sanitize-recover=all -o $@ test_epoch_race.c
 
 test_edge: test_edge.c plumshash.h
@@ -114,11 +118,11 @@ test_edge: test_edge.c plumshash.h
 test_extensive: test_extensive.c plumshash.h
 	$(CC) $(CFLAGS) $(REF) -o $@ test_extensive.c
 
-test_hybrid: test_hybrid.c plumshash.h hybrid_intern.h
+test_hybrid: test_hybrid.c plumshash.h structures/hybrid_intern.h
 	$(CC) $(CFLAGS) -pthread -o $@ test_hybrid.c
 
-test_hybrid_security: test_hybrid_security.c plumshash.h hybrid_intern.h
-	$(CC) -O1 -g -march=$(MARCH) -pthread -fsanitize=address,undefined \
+test_hybrid_security: test_hybrid_security.c plumshash.h structures/hybrid_intern.h
+	$(CC) $(INC) -O1 -g -march=$(MARCH) -pthread -fsanitize=address,undefined \
 		-fno-sanitize-recover=all -o $@ test_hybrid_security.c
 
 # Concurrent inserts ACROSS an arena chunk boundary: the chunk bookkeeping
@@ -126,37 +130,37 @@ test_hybrid_security: test_hybrid_security.c plumshash.h hybrid_intern.h
 # are handed the same chunk id and one chunk's strings resolve into the
 # other's. This is the one test that fails on a plain `clang -O2` build, so
 # it runs there (ASan serialises timing and hides the window).
-test_mt_chunk: test_mt_chunk.c plumshash.h hybrid_intern.h
+test_mt_chunk: test_mt_chunk.c plumshash.h structures/hybrid_intern.h
 	$(CC) $(CFLAGS) -pthread -o $@ test_mt_chunk.c
 
 # Slot lifecycle: evict/epoch delete semantics (tombstones), dedup across a
 # deleted slot, and churn that must not exhaust the table.
-test_hybrid_lifecycle: test_hybrid_lifecycle.c plumshash.h hybrid_intern.h
-	$(CC) -O1 -g -march=$(MARCH) -pthread -fsanitize=address,undefined \
+test_hybrid_lifecycle: test_hybrid_lifecycle.c plumshash.h structures/hybrid_intern.h
+	$(CC) $(INC) -O1 -g -march=$(MARCH) -pthread -fsanitize=address,undefined \
 		-fno-sanitize-recover=all -o $@ test_hybrid_lifecycle.c
 
 # ── benchmarks ───────────────────────────────────────────────────────────
-bench_compete: bench_compete.c plumshash.h refs/rapidhash.h refs/wyhash.h refs/xxhash.h refs/t1ha/t1ha2.c
+bench_compete: bench/bench_compete.c plumshash.h refs/rapidhash.h refs/wyhash.h refs/xxhash.h refs/t1ha/t1ha2.c
 	# -Wno-unused-function: refs/t1ha is a vendored third-party reference
 	# implementation, and its helpers are unused in the translation unit
 	# that includes them. The flag is for that file, not for ours.
-	$(CC) $(CFLAGS) $(BENCHFLAGS) $(REF) -Wno-unused-function -o $@ bench_compete.c refs/t1ha/t1ha2.c
+	$(CC) $(CFLAGS) $(BENCHFLAGS) $(REF) -Wno-unused-function -o $@ bench/bench_compete.c refs/t1ha/t1ha2.c
 
-test_speed: test_speed.c plumshash.h
-	$(CC) $(CFLAGS) $(BENCHFLAGS) $(REF) -o $@ test_speed.c
+bench_speed: bench/bench_speed.c plumshash.h
+	$(CC) $(CFLAGS) $(BENCHFLAGS) $(REF) -o $@ bench/bench_speed.c
 
 # Intern-pool bench. The single-threaded (latency) and multi-threaded
 # (throughput) sections are kept apart on purpose; `./bench_hybrid st` and
 # `./bench_hybrid mt` run them one at a time.
-bench_hybrid: bench_hybrid.c plumshash.h hybrid_intern.h
-	$(CC) $(CFLAGS) $(BENCHFLAGS) -pthread -o $@ bench_hybrid.c
+bench_hybrid: bench/bench_hybrid.c plumshash.h structures/hybrid_intern.h
+	$(CC) $(CFLAGS) $(BENCHFLAGS) -pthread -o $@ bench/bench_hybrid.c
 
 # The intern pool against a Swiss table (hashbrown-style), same process.
-bench_swiss: bench_swiss.c plumshash.h hybrid_intern.h
-	$(CC) $(CFLAGS) $(BENCHFLAGS) -pthread -o $@ bench_swiss.c
+bench_swiss: bench/bench_swiss.c plumshash.h structures/hybrid_intern.h
+	$(CC) $(CFLAGS) $(BENCHFLAGS) -pthread -o $@ bench/bench_swiss.c
 
-bench_map: bench_map.c plumshash.h plummap.h
-	$(CC) $(CFLAGS) $(BENCHFLAGS) -o $@ bench_map.c
+bench_map: bench/bench_map.c plumshash.h structures/plummap.h
+	$(CC) $(CFLAGS) $(BENCHFLAGS) -o $@ bench/bench_map.c
 
 # ── gates ────────────────────────────────────────────────────────────────
 # Quality gate: ASan/UBSan edge checks + quality suite + combination
@@ -225,14 +229,14 @@ test: all rudp-test
 	$(call run_test,./test_udp,RESULTS)
 
 # Benchmarks. `bench` writes the published min-of-7 tables to bench_results.txt
-# (gitignored) and then raw bandwidth from test_speed. Override the run count
+# (gitignored) and then raw bandwidth from bench_speed. Override the run count
 # or pin to a core: make bench RUNS=5 PIN=0
 RUNS ?=
 PIN  ?=
-bench: bench_compete test_speed bench_hybrid bench_swiss
-	python3 bench_min7.py $(if $(RUNS),--runs $(RUNS),) $(if $(PIN),--pin $(PIN),) > bench_results.txt
+bench: bench_compete bench_speed bench_hybrid bench_swiss
+	python3 bench/bench_min7.py $(if $(RUNS),--runs $(RUNS),) $(if $(PIN),--pin $(PIN),) > bench_results.txt
 	@echo "  -> bench_results.txt (tables)"
-	./test_speed
+	./bench_speed
 	@echo "  -> intern pool (single-threaded and multi-threaded sections kept separate)"
 	./bench_hybrid
 	@echo "  -> intern pool vs a Swiss table (same process, same hash)"
@@ -241,7 +245,7 @@ bench: bench_compete test_speed bench_hybrid bench_swiss
 # Mutation gates: reintroduce a known defect and require the suite to fail.
 # The map's suite is the one with a script so far (see also
 # examples/rudp/mutate.sh for the reliable-UDP model).
-mutate-map: plummap.h test_map.c plumshash.h
+mutate-map: structures/plummap.h test_map.c plumshash.h
 	sh mutate_map.sh
 
 clean:
